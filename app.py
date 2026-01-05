@@ -2183,11 +2183,15 @@ def listar_produtos():
 })
 def cadastrar_endereco(cliente_id):
     data = request.get_json()
+    cep_limpo = data['cep'].replace('-', '').replace('.', '')
+    if len(cep_limpo) > 8:
+        return jsonify({'erro': 'CEP inválido. Deve conter apenas 8 dígitos.'}), 400
+
     novo_endereco = Endereco(
         cliente_id=cliente_id,
         apelido=data['apelido'],
         rua=data['rua'],
-        cep=data['cep'],
+        cep=cep_limpo,  # Usa a variável limpa
         numero=data['numero'],
         complemento=data.get('complemento'),
         cidade=data['cidade'],
