@@ -623,7 +623,7 @@ def admin_atualizar_cliente(cliente_id_logado, id_alvo):
 @token_requerido
 @swag_from({
     'tags': ['Área do Admin (ID 1)'],
-    'summary': 'Exclui qualquer cliente do banco (Apenas Admin)',
+    'summary': 'Exclui cliente e todos os seus dados vinculados (Cascata manual)',
     'parameters': [
         {
             'name': 'Authorization',
@@ -641,51 +641,60 @@ def admin_atualizar_cliente(cliente_id_logado, id_alvo):
         }
     ],
     'responses': {
-        200: {
-            'description': 'Cliente excluído com sucesso'
-        },
-        400: {
-            'description': 'Tentativa inválida (ex: excluir o próprio admin)'
-        },
-        403: {
-            'description': 'Acesso negado'
-        },
-        404: {
-            'description': 'Cliente não encontrado'
-        }
+        200: {'description': 'Cliente e dados vinculados excluídos com sucesso'},
+        400: {'description': 'Erro de validação'},
+        403: {'description': 'Acesso negado'},
+        404: {'description': 'Cliente não encontrado'}
     }
 })
 def admin_deletar_cliente(cliente_id_logado, id_cliente):
-
-    if not is_admin(cliente_id_logado):
-        return jsonify({'erro': 'Acesso negado. Apenas administradores.'}), 403
+    # 1. Verificação de Segurança
+    if int(cliente_id_logado) != 1:
+        return jsonify({'erro': 'Acesso negado. Apenas o Super Admin pode realizar esta ação.'}), 403
 
     if int(id_cliente) == 1:
         return jsonify({'erro': 'O Super Admin (ID 1) não pode ser excluído.'}), 400
 
+    # 2. Buscar o Cliente
     cliente = Cliente.query.get(id_cliente)
-    endereco = Endereco.query.filter_by(cliente_id=id_cliente).all()
     if not cliente:
         return jsonify({'erro': 'Cliente não encontrado.'}), 404
 
     try:
-        db.session.delete(cliente)
+        # --- PASSO 1 e 2: Deletar Itens e Compras ---
+        # Buscamos todas as compras desse cliente
+        compras = Compra.query.filter_by(id_cliente=id_cliente).all()
 
-        for end in endereco:
+        for compra in compras:
+            # Para cada compra, deletamos os ITENS primeiro
+            # (Verifique se o nome do seu model é ItemCompra ou ItensCompra e o nome da coluna)
+            itens = ItemCompra.query.filter_by(id_compra=compra.id).all()
+            for item in itens:
+                db.session.delete(item)
+
+            # Depois deletamos a COMPRA
+            db.session.delete(compra)
+
+        # --- PASSO 3: Deletar Endereços ---
+        enderecos = Endereco.query.filter_by(cliente_id=id_cliente).all()
+        for end in enderecos:
             db.session.delete(end)
 
+        # --- PASSO 4: Deletar o Cliente ---
+        db.session.delete(cliente)
+
+        # Confirmar todas as alterações
         db.session.commit()
-        return jsonify({'mensagem': 'Cliente excluído com sucesso.'}), 200
+
+        return jsonify({'mensagem': f'Cliente #{id_cliente} e todos os dados vinculados foram excluídos.'}), 200
 
     except Exception as e:
         db.session.rollback()
-
+        print(f"Erro ao deletar cliente: {str(e)}")  # Log no terminal para debug
         return jsonify({
-            'erro': 'Não foi possível excluir o cliente.',
-            'detalhes': 'Verifique se existem compras ou endereços vinculados que impedem a exclusão.',
+            'erro': 'Erro ao processar exclusão em cascata.',
             'log': str(e)
         }), 500
-
 # --- Rota de Cadastro ---
 @app.route('/clientes', methods=['POST'])
 @swag_from({
