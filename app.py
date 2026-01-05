@@ -3774,53 +3774,41 @@ def cancelar_compra(cliente_id, id_compra):
     if not compra:
         return jsonify({'erro': 'Compra não encontrada'}), 404
 
-    # Verifica permissão (Dono da compra ou Admin)
     if compra.id_cliente != int(cliente_id) and int(cliente_id) != 1:
         return jsonify({'erro': 'Permissão negada.'}), 403
 
-    # Evita cancelar duas vezes
     if compra.situacao_pagamento == 'cancelado':
         return jsonify({'erro': 'Esta compra já foi cancelada.'}), 400
 
     try:
-        # 1. Muda status da compra
         compra.situacao_pagamento = 'cancelado'
         db.session.add(compra)
 
-        # -----------------------------------------------------------
-        # 2. DEVOLUÇÃO DE ESTOQUE (AQUI ESTÁ A LÓGICA QUE VOCÊ PEDIU)
-        # -----------------------------------------------------------
         itens_compra = ItemCompra.query.filter_by(id_compra=id_compra).all()
 
         for item in itens_compra:
-            # Verifica se o item tem um ID de produto vinculado
             if item.id_produto:
                 produto = Produto.query.get(item.id_produto)
 
                 if produto:
-                    # Devolve a quantidade ao estoque
                     produto.quantidade += item.quantidade
-                    db.session.add(produto)  # Marca o produto para ser atualizado no commit
+                    db.session.add(produto)
 
-            # Se for item de frete, ele não tem id_produto, então é ignorado corretamente
 
-        # -----------------------------------------------------------
-        # 3. TENTATIVA DE ESTORNO FINANCEIRO (Opcional/Stripe/MP)
-        # -----------------------------------------------------------
+
         recibo = Recibo.query.filter_by(id_compra=id_compra).first()
         msg_estorno = "Nenhum pagamento online encontrado para estornar."
         status_estorno = "complete"
 
         if recibo and recibo.stripe_charge_id:
             try:
-                # Exemplo genérico de chamada de estorno
-                # sdk.refund().create(recibo.stripe_charge_id)
+
+                sdk.refund().create(recibo.stripe_charge_id)
                 msg_estorno = "Estorno solicitado ao gateway."
             except Exception as ex:
                 msg_estorno = f"Erro no gateway: {str(ex)}"
                 status_estorno = "manual_action_required"
 
-        # Salva o registro do cancelamento/estorno
         novo_estorno = Estorno(
             id_compra=id_compra,
             status=status_estorno,
@@ -3828,7 +3816,6 @@ def cancelar_compra(cliente_id, id_compra):
         )
         db.session.add(novo_estorno)
 
-        # 4. Efetiva todas as alterações (Compra, Produtos e Estorno)
         db.session.commit()
 
         return jsonify({
