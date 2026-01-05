@@ -1284,7 +1284,6 @@ def processar_pagamento(cliente_id, id_compra):
         resultado = pagamento["response"]
 
         if "id" not in resultado:
-            # Se o MP retornar erro sem ID
             return jsonify({'erro': 'Erro no Mercado Pago', 'detalhes': resultado}), 400
 
         compra.mercadopago_payment_id = str(resultado.get('id'))
@@ -4360,35 +4359,27 @@ def login_google():
     token = data.get('token')
 
     try:
-        # 1. Valida o token com o Google
+        time.sleep(2)
         idinfo = id_token.verify_oauth2_token(token, google_requests.Request(), GOOGLE_CLIENT_ID)
         email = idinfo['email']
 
-        # 2. Verifica se o usuário já existe
         cliente = Cliente.query.filter_by(email=email).first()
-        is_new_user = False
 
         if not cliente:
-            is_new_user = True
-            # Cria o usuário com o que o Google nos dá
-            # Deixamos campos obrigatórios com placeholder ou vazios
             cliente = Cliente(
                 nome=idinfo.get('given_name', 'Usuário'),
                 sobrenome=idinfo.get('family_name', 'Google'),
                 email=email,
-                senha="LOGIN_SOCIAL_GOOGLE",  # Flag para saber que não tem senha comum
+                senha="LOGIN_SOCIAL_GOOGLE",
                 telefone="",
-                cpfCnpj=f"G-{idinfo['sub'][:12]}",  # Geramos um ID temporário
-                twofa_ativo=False  # Login social geralmente pula o 2FA interno (ou você pode exigir)
+                cpfCnpj=f"G-{idinfo['sub'][:12]}",
+                twofa_ativo=False
             )
             db.session.add(cliente)
             db.session.commit()
 
-        # 3. Gera o Token do seu sistema
         token_sistema = gerar_token(cliente.id)
 
-        # 4. Verifica se faltam dados (Onboarding necessário?)
-        # Se cpfCnpj começar com 'G-' ou telefone estiver vazio, precisa de onboarding
         needs_onboarding = cliente.cpfCnpj.startswith('G-') or not cliente.telefone
 
         return jsonify({
