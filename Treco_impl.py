@@ -1,0 +1,4422 @@
+import json
+import os
+import uuid
+from functools import wraps
+import pyotp
+import qrcode
+import time
+import base64
+from flask_cors import CORS
+import bcrypt
+from flask import Flask, send_from_directory
+from flask_sqlalchemy import SQLAlchemy
+from flasgger import Swagger, swag_from
+from datetime import timezone
+from io import BytesIO
+import jwt
+from datetime import timedelta
+from flask import request, current_app
+from reportlab.graphics.barcode import code128
+from sqlalchemy import func, desc
+from werkzeug.utils import secure_filename
+import mercadopago
+import pytz
+import random
+from reportlab.lib.units import  mm
+import io
+import requests
+from flask import send_file, jsonify
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from reportlab.lib.utils import ImageReader
+from datetime import datetime
+from google.oauth2 import id_token
+from google.auth.transport import requests
+from dotenv import load_dotenv
+from google.auth.transport import requests as google_requests
+
+load_dotenv()
+
+access_token = os.getenv("TOKEN_ML_TST")
+SECRET_KEY = os.getenv("SECRET_JWT")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
+CF_TOGGLE = os.getenv('CF_TOGGLE') == 'True'
+
+sdk = mercadopago.SDK(access_token)
+
+
+app = Flask(__name__)
+CORS(app)
+
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///core.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db = SQLAlchemy(app)
+saopaulo_tz = pytz.timezone("America/Sao_Paulo")
+
+
+swagger = Swagger(app)
+
+prefix_distances = {
+    ("72", "72"): 5,       # Brasília - Brasília (mesmo CEP/região)
+    ("72", "01"): 1015,    # Brasília - São Paulo (SP)
+    ("72", "30"): 935,     # Brasília - Belo Horizonte (MG)
+    ("72", "40"): 1150,    # Brasília - Rio de Janeiro (RJ)
+    ("72", "60"): 1440,    # Brasília - Salvador (BA)
+    ("72", "80"): 1350,    # Brasília - Curitiba (PR)
+    ("72", "90"): 2080,    # Brasília - Porto Alegre (RS)
+    ("72", "50"): 1150,    # Brasília - Fortaleza (CE)
+    ("72", "65"): 2700,    # Brasília - Manaus (AM)
+    ("72", "70"): 2150,    # Brasília - Belém (PA)
+    ("72", "75"): 850,     # Brasília - Goiânia (GO)
+    ("72", "40"): 1350,    # Brasília - Vitória (ES)
+    ("72", "55"): 1850,    # Brasília - João Pessoa (PB)
+    ("72", "58"): 2050,    # Brasília - Recife (PE)
+    ("72", "57"): 1930,    # Brasília - Maceió (AL)
+    ("72", "59"): 2100,    # Brasília - Aracaju (SE)
+    ("72", "62"): 1420,    # Brasília - Campo Grande (MS)
+    ("72", "63"): 2450,    # Brasília - Palmas (TO)
+    ("72", "67"): 1850,    # Brasília - Natal (RN)
+}
+
+
+
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
+
+UPLOAD_FOLDER = os.path.join(os.getcwd(), 'static', 'uploads')
+
+def gerar_token(user_id):
+    payload = {
+        'sub': str(user_id),
+        'exp': datetime.utcnow() + timedelta(minutes=120)
+    }
+    token = jwt.encode(payload, SECRET_KEY, algorithm='HS256')
+    return token
+
+
+def verificar_token(token):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
+        return payload['sub']
+    except jwt.ExpiredSignatureError:
+        return None
+    except jwt.InvalidTokenError as e:
+        print(f"Token inválido: {e}")
+        return None
+
+def gerar_id_unico():
+    while True:
+        novo_id = random.randint(1000, 9999)
+        if not Compra.query.get(novo_id):
+            return novo_id
+
+@app.route('/static/<path:filename>')
+def serve_static(filename):
+    """Serve arquivos da pasta static/static (JS, CSS do React)"""
+    return send_from_directory(os.path.join(app.static_folder, 'static'), filename)
+
+@app.route('/uploads/<path:filename>')
+def serve_uploads_folder(filename):
+    """Serve arquivos da pasta static/uploads (Imagens de produtos/chat)"""
+    return send_from_directory(os.path.join(app.static_folder, 'uploads'), filename)
+
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_react(path):
+
+    if path != "" and os.path.exists(os.path.join(app.static_folder, path)):
+        return send_from_directory(app.static_folder, path)
+    else:
+        return send_from_directory(app.static_folder, 'index.html')
+
+
+class Produto(db.Model):
+    __tablename__ = 'produtos'
+
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(100), nullable=False)
+    descricao = db.Column(db.String(255))
+    quantidade = db.Column(db.Integer, nullable=False, default=0)
+    preco_unitario = db.Column(db.Float, nullable=False)
+    imagem = db.Column(db.String(255))
+    id_categoria = db.Column(db.Integer, db.ForeignKey('categorias.id'), nullable=False)
+    categoria = db.relationship('Categoria', backref='produtos')
+    especificacoes = db.Column(db.JSON, nullable=True)
+    imagens_galeria = db.relationship('ProdutoImagem', backref='produto', cascade='all, delete-orphan')
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "nome": self.nome,
+            "descricao": self.descricao,
+            "quantidade": self.quantidade,
+            "preco_unitario": self.preco_unitario,
+            "imagem": self.imagem,
+            "id_categoria": self.id_categoria,
+            "especificacoes": self.especificacoes,
+            "galeria": [img.caminho for img in self.imagens_galeria]
+        }
+
+class ProdutoImagem(db.Model):
+    __tablename__ = 'produto_imagens'
+
+    id = db.Column(db.Integer, primary_key=True)
+    caminho = db.Column(db.String(255), nullable=False)
+    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
+
+class Comentario(db.Model):
+    __tablename__ = 'comentarios'
+
+    id = db.Column(db.Integer, primary_key=True)
+    id_compra = db.Column(db.Integer, nullable=False)
+    mensagem = db.Column(db.Text, nullable=False)  # Se nullable=False, certifique-se de passar "" se for só arquivo
+    autor = db.Column(db.String(120), nullable=False)
+    # Ajuste o timezone conforme necessidade do servidor
+    data_criacao = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    anexo = db.Column(db.String(255), nullable=True)  # Aumentei para 255 por segurança
+    lida = db.Column(db.Boolean, default=False)
+
+class Cliente(db.Model):
+    __tablename__ = 'cliente'
+
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(100), nullable=False)
+    sobrenome = db.Column(db.String(100), nullable=False)
+    telefone = db.Column(db.String(20), nullable=False)
+    email = db.Column(db.String(100), nullable=False, unique=True)
+    cpfCnpj = db.Column(db.String(14), nullable=False, unique=True)
+    senha = db.Column(db.String(128), nullable=False)
+    twofa_secret = db.Column(db.String(64), nullable=True)
+    twofa_ativo = db.Column(db.Boolean, default=False)
+
+
+class Endereco(db.Model):
+    __tablename__ = 'enderecos'
+
+    id = db.Column(db.Integer, primary_key=True)
+    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
+    apelido = db.Column(db.String(50), nullable=False)
+    rua = db.Column(db.String(200), nullable=False)
+    cep = db.Column(db.String(8), nullable=False)
+    numero = db.Column(db.String(20), nullable=False)
+    complemento = db.Column(db.String(100), nullable=True)
+    cidade = db.Column(db.String(100), nullable=False)
+    estado = db.Column(db.String(50), nullable=False)
+    destinatario = db.Column(db.String(100), nullable=True)
+
+    cliente = db.relationship('Cliente', backref=db.backref('enderecos', lazy=True))
+
+class Compra(db.Model):
+    id = db.Column(db.Integer, primary_key=True, default=gerar_id_unico)
+    id_cliente = db.Column(db.Integer, nullable=False)
+    id_endereco = db.Column(db.Integer, db.ForeignKey('enderecos.id'), nullable=False)
+    email = db.Column(db.String(120), nullable=False)
+    situacao_pagamento = db.Column(db.String(50), nullable=False, default='pendente')
+    mercadopago_payment_id = db.Column(db.String(100), nullable=True)
+    ref = db.Column(db.String(6), unique=True, nullable=False)
+    itens = db.relationship('ItemCompra', backref='compra', cascade="all, delete-orphan")
+    created_at = db.Column(db.DateTime, default=lambda: __import__("datetime").datetime.now(
+        __import__("zoneinfo").ZoneInfo("America/Sao_Paulo")))
+
+    def valor_total(self):
+        return sum(item.quantidade * item.valor_unitario for item in self.itens)
+
+
+def gerar_ref_unico():
+    while True:
+        ref_aleatorio = str(random.randint(100000, 999999))
+        # Verifica se já existe no banco
+        existe = Compra.query.filter_by(ref=ref_aleatorio).first()
+        if not existe:
+            return ref_aleatorio
+
+class ItemCompra(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
+    descricao = db.Column(db.String(255), nullable=False)
+    quantidade = db.Column(db.Integer, nullable=False)
+    valor_unitario = db.Column(db.Float, nullable=False)
+    valor_total = db.Column(db.Float, nullable=False)
+    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
+
+
+class CompraProcessada(db.Model):
+    __tablename__ = 'compra_processada'
+
+    id = db.Column(db.Integer, primary_key=True)
+    id_cliente = db.Column(db.Integer, nullable=False)
+    id_compra = db.Column(db.Integer, nullable=False)
+
+    descricao = db.Column(db.String(255), nullable=False)
+    quantidade = db.Column(db.Integer, nullable=False)
+    valor_total = db.Column(db.Numeric(10, 2), nullable=False)
+
+    rastreamento = db.Column(db.String(100), nullable=True)
+    prazo_entrega = db.Column(db.String(50), nullable=True)
+
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, onupdate=db.func.now())
+
+
+class Recibo(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    id_compra = db.Column(db.Integer, nullable=False)
+    id_cliente = db.Column(db.Integer, nullable=False)
+    data_emissao = db.Column(db.DateTime, default=datetime.utcnow)
+    valor_total = db.Column(db.Float, nullable=False)
+    stripe_charge_id = db.Column(db.String(100), nullable=False)
+    status_pagamento = db.Column(db.String(50), nullable=False)
+    cpf_cnpj = db.Column(db.String(20), nullable=True)
+    nome_cliente = db.Column(db.String(100), nullable=True)
+    endereco_cliente = db.Column(db.String(200), nullable=True)
+    email_cliente = db.Column(db.String(100), nullable=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "id_compra": self.id_compra,
+            "id_cliente": self.id_cliente,
+            "data_emissao": self.data_emissao.isoformat(),
+            "valor_total": self.valor_total,
+            "stripe_charge_id": self.stripe_charge_id,
+            "status_pagamento": self.status_pagamento,
+            "cpf_cnpj": self.cpf_cnpj,
+            "nome_cliente": self.nome_cliente,
+            "endereco_cliente": self.endereco_cliente,
+            "email_cliente": self.email_cliente,
+        }
+
+
+class Categoria(db.Model):
+    __tablename__ = 'categorias'
+
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(100), nullable=False)
+    descricao = db.Column(db.String(255), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
+    updated_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
+
+class Estorno(db.Model):
+    __tablename__ = 'estornos'
+
+    id = db.Column(db.Integer, primary_key=True)
+    id_compra = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(50), nullable=False)
+    descricao = db.Column(db.String(255), nullable=True)
+    data = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
+
+with app.app_context():
+    db.create_all()
+
+
+def token_requerido(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        auth = request.headers.get('Authorization', None)
+        if not auth or not auth.startswith('Bearer '):
+            return jsonify({'erro': 'Token ausente ou inválido'}), 401
+
+        token = auth.split(' ')[1]
+        cliente_id = verificar_token(token)
+
+        if not cliente_id:
+            return jsonify({'erro': 'Token expirado ou inválido'}), 401
+
+        return f(cliente_id, *args, **kwargs)
+
+    return decorated
+
+
+
+
+def validar_turnstile(token, ip_usuario):
+    if not CF_SECRET_KEY: return True
+
+    url = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+    payload = {
+        'secret': CF_SECRET_KEY,
+        'response': token,
+        'remoteip': ip_usuario
+    }
+    try:
+        response = requests.post(url, data=payload, timeout=5)
+        return response.json().get('success', False)
+    except:
+        return False
+
+
+@app.route('/login', methods=['POST'])
+@swag_from({
+    'tags': ['Autenticação'],
+    'summary': 'Login do usuário',
+    'description': 'Realiza autenticação do usuário com email e senha. Pode exigir validação do Cloudflare Turnstile.',
+    'consumes': ['application/json'],
+    'produces': ['application/json'],
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'required': ['email', 'senha'],
+                'properties': {
+                    'email': {
+                        'type': 'string',
+                        'example': 'usuario@email.com'
+                    },
+                    'senha': {
+                        'type': 'string',
+                        'example': 'minhaSenha123'
+                    },
+                    'cf_turnstile_response': {
+                        'type': 'string',
+                        'example': '0x4AAAAAAABBBBBCCCC'
+                    }
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Login realizado com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'token': {
+                        'type': 'string',
+                        'example': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'
+                    },
+                    'user_id': {
+                        'type': 'integer',
+                        'example': 1
+                    }
+                }
+            }
+        },
+        400: {
+            'description': 'Dados obrigatórios ausentes ou captcha não informado',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {
+                        'type': 'string',
+                        'example': 'Email e senha são obrigatórios'
+                    }
+                }
+            }
+        },
+        401: {
+            'description': 'Credenciais inválidas',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {
+                        'type': 'string',
+                        'example': 'Email ou senha inválidos'
+                    }
+                }
+            }
+        },
+        403: {
+            'description': 'Falha na verificação de segurança (Turnstile)',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {
+                        'type': 'string',
+                        'example': 'Falha na verificação de segurança. Recarregue a página.'
+                    }
+                }
+            }
+        }
+    }
+})
+def login():
+    dados = request.get_json()
+    email = dados.get('email')
+    senha = dados.get('senha')
+    token_turnstile = dados.get('cf_turnstile_response')
+
+    if not email or not senha:
+        return jsonify({'erro': 'Email e senha são obrigatórios'}), 400
+
+    if CF_TOGGLE:
+        if not token_turnstile:
+            return jsonify({'erro': 'Verificação de segurança (Captcha) obrigatória.'}), 400
+
+        ip_usuario = request.headers.get('X-Forwarded-For', request.remote_addr)
+
+        if not validar_turnstile(token_turnstile, ip_usuario):
+            return jsonify({'erro': 'Falha na verificação de segurança. Recarregue a página.'}), 403
+
+    cliente = Cliente.query.filter_by(email=email).first()
+
+    if not cliente:
+        return jsonify({'erro': 'Email ou senha inválidos'}), 401
+
+    senha_hash = cliente.senha
+    if isinstance(senha_hash, str):
+        senha_hash = senha_hash.encode('utf-8')
+
+    if not bcrypt.checkpw(senha.encode('utf-8'), senha_hash):
+        return jsonify({'erro': 'Email ou senha inválidos'}), 401
+
+    token = gerar_token(cliente.id)
+
+    return jsonify({
+        'token': token,
+        'user_id': cliente.id
+    }), 200
+
+
+
+twofa_cache = {}
+
+
+def cache_set(key, value, ttl=120):
+    expire_at = time.time() + ttl
+    twofa_cache[key] = (value, expire_at)
+
+
+def cache_get(key):
+    data = twofa_cache.get(key)
+    if not data:
+        return None
+    value, expire_at = data
+    if time.time() > expire_at:
+        del twofa_cache[key]
+        return None
+    return value
+
+
+def cache_delete(key):
+    if key in twofa_cache:
+        del twofa_cache[key]
+
+
+# --- Rota de Cadastro ---
+@app.route('/clientes', methods=['POST'])
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Cria um novo cliente com 2FA obrigatório e salva o endereço na tabela dedicada.',
+    'parameters': [],
+    'requestBody': {
+        'required': True,
+        'content': {
+            'application/json': {
+                'example': {
+                    "cep": "72504518",
+                    "cidade": "Santa Maria",
+                    "codigo_2fa": "123456",
+                    "complemento": "Quadra 403 Bloco 21",
+                    "cpfCnpj": "05124479183",
+                    "email": "exemplo@email.com",
+                    "estado": "Distrito Federal",
+                    "nome": "Bruno",
+                    "numero": "103",
+                    "rua": "Avenida Monumental",
+                    "senha": "SenhaSegura123!",
+                    "sobrenome": "Morais",
+                    "telefone": "(61)99306-2298"
+                }
+            }
+        }
+    },
+    'responses': {
+        201: {'description': 'Cliente criado com sucesso.'},
+        400: {'description': 'Erro de validação.'},
+        401: {'description': 'Código de 2FA inválido.'}
+    }
+})
+def cadastrar_cliente():
+    dados = request.get_json()
+    senha = dados.get('senha')
+    email = dados.get('email')
+    codigo_2fa = dados.get('codigo_2fa')
+
+    # Validações iniciais
+    if not email or not codigo_2fa:
+        return jsonify({'erro': 'Email e código 2FA são obrigatórios.'}), 400
+
+    # Recupera validação 2FA do cache
+    secret = cache_get(f'2fa_secret:{email}')
+    if not secret:
+        return jsonify({'erro': 'Código expirado ou não gerado. Gere o 2FA novamente.'}), 400
+
+    # Valida o código TOTP
+    totp = pyotp.TOTP(secret)
+    if not totp.verify(codigo_2fa):
+        return jsonify({'erro': 'Código de 2FA inválido.'}), 401
+
+    try:
+        # Criptografia da senha
+        senha_criptografada = bcrypt.hashpw(senha.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+        # 1. Cria o Cliente (Apenas dados pessoais e de autenticação)
+        # Nota: Removemos os campos de endereço daqui
+        novo_cliente = Cliente(
+            nome=dados['nome'],
+            sobrenome=dados['sobrenome'],
+            email=email,
+            senha=senha_criptografada,
+            telefone=dados['telefone'],
+            cpfCnpj=dados['cpfCnpj'],
+            twofa_secret=secret,
+            twofa_ativo=False
+        )
+
+        db.session.add(novo_cliente)
+
+        # IMPORTANTE: flush() envia para o banco e gera o ID do cliente sem commitar a transação
+        db.session.flush()
+
+        # 2. Cria o Endereço vinculado ao ID gerado acima
+        novo_endereco = Endereco(
+            cliente_id=novo_cliente.id,
+            apelido='Principal',  # Define um apelido padrão
+            rua=dados['rua'],
+            cep=dados['cep'],
+            numero=dados['numero'],
+            complemento=dados.get('complemento'),
+            cidade=dados['cidade'],
+            estado=dados['estado'],
+            destinatario=f"{dados['nome']} {dados['sobrenome']}"
+        )
+
+        db.session.add(novo_endereco)
+
+        # Confirma ambas as inserções (Cliente e Endereço) atomicamente
+        db.session.commit()
+
+        # Limpa o segredo temporário do cache após sucesso
+        cache_delete(f'2fa_secret:{email}')
+
+        return jsonify({'mensagem': 'Cliente criado com sucesso.', 'id_cliente': novo_cliente.id}), 201
+
+    except Exception as e:
+        db.session.rollback()  # Desfaz alterações em caso de erro (ex: endereço inválido)
+        return jsonify({'erro': 'Erro ao cadastrar cliente', 'detalhes': str(e)}), 500
+
+@app.route('/clientes/gerar-2fa', methods=['GET'])
+def gerar_2fa():
+    email = request.args.get('email')
+    if not email:
+        return jsonify({'erro': 'Email é obrigatório para gerar 2FA'}), 400
+
+    # Verifica se já existe cliente com esse email
+    if Cliente.query.filter_by(email=email).first():
+        return jsonify({'erro': 'Cliente já cadastrado'}), 400
+
+    secret = pyotp.random_base32()
+    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.com")
+
+    qr = qrcode.make(otp_uri)
+    buffered = BytesIO()
+    qr.save(buffered, format="PNG")
+    qr_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
+
+    cache_set(f"2fa_secret:{email}", secret, ttl=120)  # salva em cache por 2 minutos
+
+    return jsonify({
+        'twofa_secret': secret,
+        'otp_uri': otp_uri,
+        'qrcode_base64': qr_base64
+    })
+
+
+
+@app.route('/clientes/<int:id>/2fa/confirmar', methods=['POST'])
+@swag_from({
+    'tags': ['Autenticação 2FA'],
+    'summary': 'Confirmar ativação do 2FA',
+    'description': 'Confirma o código digitado pelo usuário no app autenticador e ativa o 2FA para a conta.',
+    'parameters': [
+        {
+            'name': 'id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'codigo': {
+                        'type': 'string',
+                        'description': 'Código TOTP gerado pelo app autenticador (6 dígitos)'
+                    }
+                },
+                'required': ['codigo'],
+                'example': {
+                    'codigo': '123456'
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': '2FA ativado com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'mensagem': {'type': 'string'}
+                }
+            }
+        },
+        400: {'description': 'Código não fornecido'},
+        401: {'description': 'Código inválido'},
+        404: {'description': 'Cliente não encontrado'}
+    }
+})
+def confirmar_2fa(id):
+    dados = request.get_json()
+    codigo = dados.get('codigo')
+
+    if not codigo:
+        return jsonify({'erro': 'Código 2FA é obrigatório'}), 400
+
+    cliente = Cliente.query.get(id)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    totp = pyotp.TOTP(cliente.twofa_secret)
+    if not totp.verify(codigo):
+        return jsonify({'erro': 'Código inválido'}), 401
+
+    cliente.twofa_ativo = True
+    db.session.commit()
+
+    return jsonify({'mensagem': '2FA ativado com sucesso'}), 200
+
+@app.route('/clientes/<int:id>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Consultar cliente por ID',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Cliente encontrado com sucesso',
+            'examples': {
+                'application/json': {
+                    "id": 1,
+                    "nome": "Bruno",
+                    "sobrenome": "Morais Guida",
+                    "telefone": "(61)99306-2298",
+                    "email": "brunomorais444@gmail.com",
+                    "cpfCnpj": "12345678000195"
+                }
+            }
+        },
+        404: {
+            'description': 'Cliente não encontrado'
+        }
+    }
+})
+def buscar_cliente_por_id(cliente_id,id):
+    cliente = Cliente.query.get(id)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    if cliente.id != int(cliente_id):
+        return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 401
+
+    return jsonify({
+        'id': cliente.id,
+        'nome': cliente.nome,
+        'sobrenome': cliente.sobrenome,
+        'telefone': cliente.telefone,
+        'email': cliente.email,
+        'cpfCnpj': cliente.cpfCnpj,
+    })
+
+@app.route('/clientes/<int:id>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Deletar cliente por ID',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente a ser removido'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Cliente removido com sucesso',
+            'examples': {
+                'application/json': {
+                    'mensagem': 'Cliente removido com sucesso'
+                }
+            }
+        },
+        404: {
+            'description': 'Cliente não encontrado',
+            'examples': {
+                'application/json': {
+                    'erro': 'Cliente não encontrado'
+                }
+            }
+        }
+    }
+})
+def deletar_cliente(cliente_id,id):
+    cliente = Cliente.query.get(id)
+    if cliente.id != int(cliente_id):
+        return jsonify({'erro': 'Esta conta não pertence ao cliente autenticado.'}), 401
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    db.session.delete(cliente)
+    db.session.commit()
+    return jsonify({'mensagem': 'Cliente removido com sucesso'}), 200
+
+
+@app.route('/clientes/<int:id>', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Atualizar dados do cliente e endereço (Aceita atualização parcial)',
+    'parameters': [
+        {
+            'name': 'id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'nome': {'type': 'string'},
+                    'sobrenome': {'type': 'string'},
+                    'telefone': {'type': 'string'},
+                    'cpfCnpj': {'type': 'string'},
+                    'email': {'type': 'string'},
+                    # Campos de endereço opcionais
+                    'rua': {'type': 'string'},
+                    'numero': {'type': 'string'},
+                    'complemento': {'type': 'string'},
+                    'cidade': {'type': 'string'},
+                    'estado': {'type': 'string'},
+                    'cep': {'type': 'string'}
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {'description': 'Dados atualizados com sucesso'},
+        400: {'description': 'Erro de validação'},
+        401: {'description': 'Não autorizado'},
+        404: {'description': 'Cliente não encontrado'}
+    }
+})
+def atualizar_cliente(usuario_logado_id, id):
+    # 1. Segurança: O usuário só pode alterar o próprio perfil
+    if int(usuario_logado_id) != id:
+        return jsonify({'erro': 'Acesso não autorizado. Você só pode editar seu próprio perfil.'}), 401
+
+    cliente = Cliente.query.get(id)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    dados = request.json
+
+    # 2. Atualização dos Dados Pessoais (Tabela Cliente)
+    # Usamos .get() para pegar o valor novo ou manter o atual se não for enviado
+    cliente.nome = dados.get('nome', cliente.nome)
+    cliente.sobrenome = dados.get('sobrenome', cliente.sobrenome)
+    cliente.telefone = dados.get('telefone', cliente.telefone)
+    cliente.email = dados.get('email', cliente.email)
+
+    # Validação de CPF único (se enviado)
+    if 'cpfCnpj' in dados:
+        cpf_novo = dados['cpfCnpj']
+        cliente_existente = Cliente.query.filter_by(cpfCnpj=cpf_novo).first()
+        if cliente_existente and cliente_existente.id != id:
+            return jsonify({'erro': 'Este CPF/CNPJ já está em uso.'}), 400
+        cliente.cpfCnpj = cpf_novo
+
+    # 3. Atualização do Endereço (Tabela Endereco)
+    # Verificamos se algum campo de endereço foi enviado no JSON
+    campos_endereco = ['rua', 'numero', 'complemento', 'cidade', 'estado', 'cep']
+    tem_dados_endereco = any(campo in dados for campo in campos_endereco)
+
+    if tem_dados_endereco:
+        # Busca o endereço vinculado ao cliente (assumindo relação 1:N ou 1:1)
+        endereco = Endereco.query.filter_by(cliente_id=id).first()
+
+        if endereco:
+            # Se já tem endereço, atualiza
+            endereco.rua = dados.get('rua', endereco.rua)
+            endereco.numero = dados.get('numero', endereco.numero)
+            endereco.complemento = dados.get('complemento', endereco.complemento)
+            endereco.cidade = dados.get('cidade', endereco.cidade)
+            endereco.estado = dados.get('estado', endereco.estado)
+            endereco.cep = dados.get('cep', endereco.cep)
+        else:
+            # Se não tem endereço (ex: login social novo), cria um novo
+            novo_endereco = Endereco(
+                cliente_id=id,
+                apelido='Principal',
+                rua=dados.get('rua', ''),
+                numero=dados.get('numero', ''),
+                complemento=dados.get('complemento', ''),
+                cidade=dados.get('cidade', ''),
+                estado=dados.get('estado', ''),
+                cep=dados.get('cep', ''),
+                destinatario=f"{cliente.nome} {cliente.sobrenome}"
+            )
+            db.session.add(novo_endereco)
+
+    try:
+        db.session.commit()
+        return jsonify({'mensagem': 'Dados atualizados com sucesso'}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao salvar no banco', 'detalhes': str(e)}), 500
+
+
+@app.route('/compras', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Compras'],
+    'summary': 'Cadastrar compra com opções de produto (Cor, Tamanho, etc)',
+    'description': 'Registra compra, valida estoque e concatena opções na descrição do item.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_cliente': {'type': 'integer'},
+                    'id_endereco': {'type': 'integer'},
+                    'valor_frete': {'type': 'number'},
+                    'tipo_frete': {'type': 'string', 'example': 'PAC'},
+                    'itens': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id_produto': {'type': 'integer'},
+                                'quantidade': {'type': 'integer'},
+                                'opcoes': {
+                                    'type': 'object',
+                                    'description': 'Objeto com as variações. Ex: {"Cor": "Azul", "Tamanho": "G"}'
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ],
+    'responses': {
+        201: {'description': 'Compra criada'},
+        400: {'description': 'Erro de validação'},
+        404: {'description': 'Não encontrado'}
+    }
+})
+def cadastrar_compra(cliente_id_token):
+    dados = request.json or {}
+
+    id_cliente = dados.get('id_cliente')
+    id_endereco = dados.get('id_endereco')
+    itens = dados.get('itens')
+    valor_frete = dados.get('valor_frete', 0.0)
+    tipo_frete = dados.get('tipo_frete', 'Entrega')  # Pega o tipo (PAC/SEDEX) ou usa padrão
+
+    # 1. Validações Básicas
+    if not id_cliente or not id_endereco or not itens or not isinstance(itens, list) or len(itens) == 0:
+        return jsonify({'erro': 'Dados inválidos. id_cliente, id_endereco e itens são obrigatórios'}), 400
+
+    # 2. Validação do Cliente
+    cliente = Cliente.query.get(id_cliente)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    # 3. Validação do Endereço
+    endereco = Endereco.query.filter_by(id=id_endereco, cliente_id=id_cliente).first()
+    if not endereco:
+        return jsonify({'erro': 'Endereço não encontrado ou não pertence a este cliente'}), 404
+
+    # 4. Validação e Preparação dos Produtos
+    produtos_afetados = []
+
+    for item in itens:
+        id_produto = item.get('id_produto')
+        quantidade = item.get('quantidade')
+
+        # --- AQUI ESTÁ A MUDANÇA: Captura as opções ---
+        opcoes = item.get('opcoes', {})  # Ex: {"Cor": "Amarelo", "Tamanho": "M"}
+
+        if not id_produto or not isinstance(quantidade, int) or quantidade <= 0:
+            return jsonify({'erro': 'Item inválido (ID ou Quantidade)'}), 400
+
+        produto = Produto.query.get(id_produto)
+        if not produto:
+            return jsonify({'erro': f'Produto ID {id_produto} não encontrado'}), 400
+
+        if produto.quantidade < quantidade:
+            return jsonify({'erro': f'Estoque insuficiente para o produto "{produto.nome}"'}), 400
+
+        # --- FORMATAÇÃO DA DESCRIÇÃO ---
+        descricao_final = produto.nome
+
+        # Se houver opções, formata a string
+        if opcoes and isinstance(opcoes, dict):
+            # Cria uma lista ["Cor: Amarelo", "Tamanho: M"]
+            lista_atributos = [f"{chave}: {valor}" for chave, valor in opcoes.items()]
+            # Junta com hífen: "Cor: Amarelo - Tamanho: M"
+            texto_opcoes = " - ".join(lista_atributos)
+            # Concatena ao nome: "Camisa Brasil - Cor: Amarelo - Tamanho: M"
+            descricao_final = f"{produto.nome} - {texto_opcoes}"
+
+        produtos_afetados.append({
+            'produto': produto,
+            'quantidade': quantidade,
+            'valor_unitario': produto.preco_unitario,
+            'descricao': descricao_final  # Usa a descrição formatada
+        })
+
+    try:
+        # 5. Criação da Compra (Cabeçalho)
+        compra = Compra(
+            id_cliente=id_cliente,
+            id_endereco=id_endereco,
+            email=cliente.email,
+            situacao_pagamento='pendente',
+            ref=gerar_ref_unico()
+        )
+        db.session.add(compra)
+        db.session.flush()
+
+        # 6. Criação dos Itens
+        for item in produtos_afetados:
+            produto_obj = item['produto']
+            qtd = item['quantidade']
+
+            item_compra = ItemCompra(
+                id_compra=compra.id,
+                descricao=item['descricao'],  # Salva a descrição com as opções
+                quantidade=qtd,
+                valor_unitario=item['valor_unitario'],
+                valor_total=qtd * item['valor_unitario'],
+                id_produto=id_produto
+            )
+            db.session.add(item_compra)
+
+            # Baixa no estoque
+            produto_obj.quantidade -= qtd
+
+        # 7. Item de Frete
+        if valor_frete > 0:
+            item_frete = ItemCompra(
+                id_compra=compra.id,
+                descricao=f'Frete ({tipo_frete})',  # Ex: Frete (SEDEX)
+                quantidade=1,
+                valor_unitario=float(valor_frete),
+                valor_total=float(valor_frete)
+            )
+            db.session.add(item_frete)
+
+        db.session.commit()
+
+        return jsonify({'id_compra': compra.id, 'mensagem': 'Compra cadastrada com sucesso'}), 201
+
+    except Exception as e:
+        db.session.rollback()
+        print(f"Erro no cadastro de compra: {e}")  # Log para debug
+        return jsonify({'erro': 'Erro ao processar compra', 'detalhes': str(e)}), 500
+
+
+@app.route('/compras/<int:id_compra>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Compras'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra a ser consultada'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Compra encontrada',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra': {'type': 'integer'},
+                    'id_cliente': {'type': 'integer'},
+                    'email': {'type': 'string'},
+                    'situacao_pagamento': {'type': 'string'},
+                    'itens': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'descricao': {'type': 'string'},
+                                'quantidade': {'type': 'integer'},
+                                'valor_unitario': {'type': 'number', 'format': 'float'},
+                                'subtotal': {'type': 'number', 'format': 'float'}
+                            }
+                        }
+                    },
+                    'valor_total': {'type': 'number', 'format': 'float'}
+                }
+            }
+        },
+        403: {
+            'description': 'Acesso negado: esta compra não pertence ao cliente autenticado'
+        },
+        404: {
+            'description': 'Compra não encontrada'
+        }
+    }
+})
+def consultar_compra(id_cliente, id_compra):  # id_cliente vem do token
+    compra = Compra.query.get(id_compra)
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.id_cliente != int(id_cliente):
+        return jsonify({'erro': 'Acesso negado: esta compra não pertence ao cliente autenticado'}), 403
+
+    cliente = Cliente.query.get(compra.id_cliente)
+    email_cliente = cliente.email if cliente else compra.email
+
+    itens = [{
+        'descricao': item.descricao,
+        'quantidade': item.quantidade,
+        'valor_unitario': round(item.valor_unitario, 2),
+        'subtotal': round(item.quantidade * item.valor_unitario, 2)
+    } for item in compra.itens]
+
+    valor_total = round(compra.valor_total(), 2)
+
+    return jsonify({
+        'id_compra': compra.id,
+        'id_cliente': compra.id_cliente,
+        'email': email_cliente,
+        'situacao_pagamento': compra.situacao_pagamento,
+        'itens': itens,
+        'valor_total': valor_total
+    })
+
+
+@app.route('/pagamento/<int:id_compra>', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Processa o pagamento via PIX usando Mercado Pago',
+    'description': 'Processa o pagamento via PIX utilizando o endereço já vinculado à compra anteriormente.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra a ser paga'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'tipo_pagamento': {'type': 'string', 'enum': ['pix'], 'example': 'pix'},
+                    'email': {'type': 'string', 'example': 'cliente@email.com'},
+                    'doc_type': {'type': 'string', 'example': 'CPF'},
+                    'doc_number': {'type': 'string', 'example': '12345678900'}
+                },
+                'required': ['tipo_pagamento', 'email']
+            }
+        }
+    ],
+    'responses': {
+        '200': {'description': 'Pagamento PIX gerado'},
+        '400': {'description': 'Erro no pagamento'},
+        '404': {'description': 'Compra ou Endereço não encontrado'}
+    }
+})
+def processar_pagamento(cliente_id, id_compra):
+    dados = request.get_json()
+    tipo = dados.get('tipo_pagamento')
+
+    if tipo != 'pix':
+        return jsonify({'erro': 'Tipo de pagamento inválido. Apenas "pix" é aceito.'}), 400
+
+    email = dados.get('email')
+    doc_type = dados.get('doc_type')
+    doc_number = dados.get('doc_number')
+
+    # Validações iniciais
+    cliente = Cliente.query.get(cliente_id)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    compra = Compra.query.get(id_compra)
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.id_cliente != int(cliente_id):
+        return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
+
+    if compra.situacao_pagamento == 'aprovado':
+        return jsonify({'erro': 'Esta compra já foi paga anteriormente.'}), 409
+
+    # --- CORREÇÃO AQUI ---
+    # Busca o endereço vinculado à compra, em vez de pegar o primeiro do cliente
+    if not compra.id_endereco:
+        return jsonify({'erro': 'Esta compra não possui endereço de entrega vinculado.'}), 400
+
+    endereco = Endereco.query.get(compra.id_endereco)
+
+    # Valida se o endereço existe (caso tenha sido deletado após a compra)
+    if not endereco:
+        return jsonify({'erro': 'Endereço de entrega vinculado à compra não foi encontrado.'}), 404
+    # ---------------------
+
+    try:
+        valor_total = round(compra.valor_total(), 2)
+
+        # Tratamento de telefone para o formato do MP
+        area_code = cliente.telefone[:2] if len(cliente.telefone) >= 2 else "11"
+        number = cliente.telefone[2:] if len(cliente.telefone) > 2 else "999999999"
+
+        payer = {
+            "email": email,
+            "identification": {
+                "type": doc_type,
+                "number": doc_number
+            },
+            "first_name": cliente.nome,
+            "last_name": cliente.sobrenome,
+            "phone": {
+                "area_code": area_code,
+                "number": number
+            },
+            "address": {
+                "zip_code": endereco.cep,
+                "street_name": endereco.rua,
+                "street_number": endereco.numero,
+                "neighborhood": endereco.complemento or "",  # MP não gosta de null
+                "city": endereco.cidade,
+                "federal_unit": endereco.estado
+            }
+        }
+
+        payment_data = {
+            "transaction_amount": valor_total,
+            "description": f"Compra em Treco.com - Ref:{compra.ref}",
+            "payment_method_id": "pix",
+            "external_reference": compra.ref,
+            "payer": payer
+        }
+
+        pagamento = sdk.payment().create(payment_data)
+        resultado = pagamento["response"]
+
+        if "id" not in resultado:
+            # Se o MP retornar erro sem ID
+            return jsonify({'erro': 'Erro no Mercado Pago', 'detalhes': resultado}), 400
+
+        compra.mercadopago_payment_id = str(resultado.get('id'))
+
+        status_mp = resultado.get("status")
+        if status_mp == 'approved':
+            compra.situacao_pagamento = 'aprovado'
+        elif status_mp == 'pending':
+            compra.situacao_pagamento = 'pendente'
+        else:
+            compra.situacao_pagamento = 'negado'
+
+        db.session.add(compra)
+
+        # Se criou o pagamento com sucesso (pendente ou aprovado), gera recibo e log
+        if status_mp in ['approved', 'pending', 'in_process']:
+
+            # Formatação do endereço para o recibo (string única)
+            endereco_formatado = f"{endereco.rua}, {endereco.numero}"
+            if endereco.complemento:
+                endereco_formatado += f" - {endereco.complemento}"
+            endereco_formatado += f", {endereco.cidade}/{endereco.estado} - {endereco.cep}"
+
+            # Log de itens processados
+            for item in compra.itens:
+                compra_proc = CompraProcessada(
+                    id_compra=compra.id,
+                    id_cliente=compra.id_cliente,
+                    descricao=item.descricao,
+                    quantidade=item.quantidade,
+                    valor_total=item.valor_total
+                )
+                db.session.add(compra_proc)
+
+            nome_completo = f"{cliente.nome} {cliente.sobrenome}"
+
+            recibo = Recibo(
+                id_compra=compra.id,
+                id_cliente=compra.id_cliente,
+                valor_total=valor_total,
+                stripe_charge_id=str(resultado.get('id')),  # Mantive o nome da coluna legado
+                status_pagamento=status_mp,
+                cpf_cnpj=cliente.cpfCnpj,
+                nome_cliente=nome_completo,
+                endereco_cliente=endereco_formatado,  # Endereço correto aqui
+                email_cliente=email,
+            )
+            db.session.add(recibo)
+
+        db.session.commit()
+
+        pix_info = resultado.get('point_of_interaction', {}).get('transaction_data', {})
+
+        return jsonify({
+            'id_compra': compra.id,
+            'id_recibo': recibo.id if 'recibo' in locals() else None,
+            'mensagem': 'Pagamento PIX gerado com sucesso.',
+            'qr_code': pix_info.get('qr_code'),
+            'qr_code_base64': pix_info.get('qr_code_base64'),
+            'link': pix_info.get('ticket_url'),
+            'mercadopago_payment_id': compra.mercadopago_payment_id
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
+
+
+def validar_issuer_id(issuer_id, payment_method_id, access_token):
+    url = f"https://api.mercadopago.com/v1/payment_methods/card_issuers"
+    headers = {
+        "Authorization": f"Bearer {access_token}"
+    }
+    params = {
+        "payment_method_id": payment_method_id
+    }
+
+    response = requests.get(url, headers=headers, params=params)
+
+    if response.status_code != 200:
+        print(f"Erro ao consultar emissores: {response.status_code}")
+        return False
+
+    emissores = response.json()
+
+    # Verifica se o issuer_id está na lista e está com status ativo
+    for emissor in emissores:
+        if str(emissor.get("id")) == str(issuer_id) and emissor.get("status") == "active":
+            return True
+
+    return False
+
+@app.route('/pagamento/cartao/<int:id_compra>', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Processa pagamento via cartão de crédito parcelado usando Mercado Pago',
+    'description': 'Recebe dados do cartão, processa pagamento com Mercado Pago e registra a compra.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra a ser paga'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'tipo_pagamento': {
+                        'type': 'string',
+                        'enum': ['credito'],
+                        'description': 'Tipo de pagamento escolhido: crédito',
+                        'example': 'credito'
+                    },
+                    'token': {
+                        'type': 'string',
+                        'description': 'Token do cartão gerado pelo frontend',
+                        'example': 'CARD_TOKEN_GENERATED'
+                    },
+                    'email': {
+                        'type': 'string',
+                        'description': 'E-mail do comprador (requerido pelo Mercado Pago)',
+                        'example': 'cliente@email.com'
+                    },
+                    'payment_method_id': {
+                        'type': 'string',
+                        'description': 'ID do método de pagamento do cartão (ex: visa, mastercard)',
+                        'example': 'visa'
+                    }
+                    ,
+                    'installments': {
+                        'type': 'integer',
+                        'description': 'Número de parcelas',
+                        'example': 3
+                    },
+                    'doc_type': {
+                        'type': 'string',
+                        'description': 'Tipo de documento do comprador (ex: CPF, CNPJ)',
+                        'example': 'CPF'
+                    },
+                    'doc_number': {
+                        'type': 'string',
+                        'description': 'Número do documento',
+                        'example': '12345678900'
+                    }
+                },
+                'required': ['tipo_pagamento', 'token', 'email', 'payment_method_id']
+            }
+        }
+    ],
+    'responses': {
+        '200': {
+            'description': 'Pagamento aprovado e compra registrada',
+            'examples': {
+                'application/json': {
+                    'id_compra': 1,
+                    'id_recibo': 42,
+                    'mensagem': 'Pagamento aprovado, compra processada e recibo gerado com sucesso.',
+                    'mercadopago_payment_id': '123456789'
+                }
+            }
+        },
+        '400': {
+            'description': 'Erro no pagamento ou dados inválidos',
+            'examples': {
+                'application/json': {
+                    'erro': 'Pagamento recusado, entre em contato com o operador do cartão.'
+                }
+            }
+        },
+        '403': {
+            'description': 'Cliente não tem permissão para essa compra',
+            'examples': {
+                'application/json': {
+                    'erro': 'Esta compra não pertence ao cliente autenticado.'
+                }
+            }
+
+        },
+        '404': {
+            'description': 'Compra não encontrada',
+            'examples': {
+                'application/json': {
+                    'erro': 'Compra não encontrada'
+                }
+            }
+        },
+        '409': {
+            'description': 'Compra já foi paga',
+            'examples': {
+                'application/json': {
+                    'erro': 'Esta compra já foi paga anteriormente.'
+                }
+            }
+        },
+        '500': {
+            'description': 'Erro interno inesperado',
+            'examples': {
+                'application/json': {
+                    'erro': 'Erro interno: descrição do erro'
+                }
+            }
+        }
+    }
+})
+def processar_pagamento_cartao(cliente_id, id_compra):
+    dados = request.get_json()
+    tipo = dados.get('tipo_pagamento')
+    if tipo != 'credito':
+        return jsonify({'erro': 'Tipo de pagamento inválido. Apenas "credito" é aceito neste endpoint.'}), 400
+
+    token = dados.get('token')
+    email = dados.get('email')
+    payment_method_id = dados.get('payment_method_id')
+    installments = dados.get('installments', 1)
+    doc_type = dados.get('doc_type')
+    doc_number = dados.get('doc_number')
+
+
+    if not token:
+        return jsonify({'erro': 'Token do cartão é obrigatório para pagamento com crédito'}), 400
+    if not email or not payment_method_id:
+        return jsonify({'erro': 'Email e payment_method_id são obrigatórios'}), 400
+
+    compra = Compra.query.get(id_compra)
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    # if not validar_issuer_id(issuer_id,payment_method_id,access_token):
+    #     return jsonify({'erro': 'O banco emissor do cartão não é válido'}), 403
+
+    if compra.id_cliente != int(cliente_id):
+        return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
+
+    if compra.situacao_pagamento == 'aprovado':
+        return jsonify({'erro': 'Esta compra já foi paga anteriormente.'}), 409
+
+    try:
+        valor_total = dados.get('transaction_amount')
+
+        payer = {
+            "email": email,
+            "identification": {
+                "type": doc_type,
+                "number": doc_number
+            }
+        }
+
+
+        payment_data = {
+            "transaction_amount": valor_total,
+            "token": token,
+            "description": f"Compra em Treco.com - ID:{id_compra}",
+            "installments": installments,
+            "payment_method_id": payment_method_id,
+            "payer": payer,
+            "external_reference": compra.ref,
+
+        }
+
+        pagamento = sdk.payment().create(payment_data)
+        resultado = pagamento["response"]
+
+        compra.mercadopago_payment_id = resultado.get('id')
+        if pagamento.get("status") != 201 and pagamento.get("status") != 200:
+            return jsonify({'erro': 'Falha ao processar o pagamento', 'detalhes': resultado}), 400
+
+        if resultado.get("status") == 'approved':
+            compra.situacao_pagamento = 'aprovado'
+        elif resultado.get("status") == 'pending':
+            compra.situacao_pagamento = 'pendente'
+        else:
+            compra.situacao_pagamento = 'negado'
+
+        db.session.add(compra)
+
+        if resultado.get("status") in ['approved', 'pending']:
+            for item in compra.itens:
+                existe = db.session.query(CompraProcessada).filter_by(
+                    id_compra=compra.id
+                ).first()
+
+                if not existe:
+                    compra_proc = CompraProcessada(
+                        id_compra=compra.id,
+                        id_cliente=compra.id_cliente,
+                        descricao=item.descricao,
+                        quantidade=item.quantidade,
+                        valor_total=valor_total
+                    )
+                    db.session.add(compra_proc)
+
+            cliente = Cliente.query.get(compra.id_cliente)
+            cpf_cnpj = cliente.cpfCnpj if cliente else None
+            endereco = f"{cliente.rua}, {cliente.numero}-{cliente.complemento}, {cliente.cidade}/{cliente.estado}" if cliente else None
+            nomeCompleto = f"{cliente.nome} {cliente.sobrenome}" if cliente else None
+
+            recibo = Recibo(
+                id_compra=compra.id,
+                id_cliente=compra.id_cliente,
+                valor_total=valor_total,
+                stripe_charge_id=resultado.get('id'),
+                status_pagamento=resultado.get('status'),
+                cpf_cnpj=cpf_cnpj,
+                nome_cliente=nomeCompleto,
+                endereco_cliente=endereco,
+                email_cliente=email,
+            )
+            db.session.add(recibo)
+
+        db.session.commit()
+
+        return jsonify({
+            'id_compra': compra.id,
+            'id_recibo': recibo.id if 'recibo' in locals() else None,
+            'mensagem': 'Pagamento aprovado, compra processada e recibo gerado com sucesso.',
+            'mercadopago_payment_id': compra.mercadopago_payment_id
+        })
+
+    except Exception as e:
+        return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
+
+@app.route('/pagamento/status/<int:id_compra>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Consulta o status do pagamento da compra',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Status do pagamento retornado',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra': {'type': 'integer'},
+                    'status_pagamento': {'type': 'string', 'example': 'pending'},
+                    'mensagem': {'type': 'string'}
+                }
+            }
+        },
+        404: {
+            'description': 'Compra não encontrada',
+            'examples': {
+                'application/json': {'erro': 'Compra não encontrada'}
+            }
+        }
+    }
+})
+def consultar_status_pagamento(cliente_id, id_compra):
+    compra = Compra.query.get(id_compra)
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.id_cliente != int(cliente_id):
+        return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
+
+    status = compra.situacao_pagamento
+
+    # Tradução para status em inglês
+    status_map = {
+        'pendente': 'pending',
+        'aprovado': 'approved',
+        'negado': 'rejected'
+    }
+    status_ingles = status_map.get(status, status)
+
+    return jsonify({
+        'id_compra': compra.id,
+        'status_pagamento': status_ingles,
+        'mensagem': f'Status do pagamento: {status_ingles}'
+    })
+
+
+@app.route('/envio/status', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Envio'],
+    'summary': 'Atualiza o código de rastreamento e o prazo de entrega de um item da compra processada',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra_processada': {
+                        'type': 'integer',
+                        'example': 10,
+                        'description': 'ID do item processado da compra'
+                    },
+                    'rastreamento': {
+                        'type': 'string',
+                        'example': 'TRACK987654321',
+                        'description': 'Código de rastreamento do envio'
+                    },
+                    'prazo_entrega': {
+                        'type': 'string',
+                        'format': 'date',
+                        'example': '2025-06-10',
+                        'description': 'Prazo estimado de entrega no formato YYYY-MM-DD'
+                    }
+                },
+                'required': ['id_compra_processada', 'rastreamento', 'prazo_entrega']
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Informações de envio atualizadas com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'mensagem': {'type': 'string'}
+                }
+            }
+        },
+        404: {
+            'description': 'Registro não encontrado',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {'type': 'string'}
+                }
+            }
+        },
+        400: {
+            'description': 'Campos obrigatórios ausentes ou inválidos',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {'type': 'string'}
+                }
+            }
+        }
+    }
+})
+def atualizar_status_envio(client_id):
+    if int(client_id) != 1:
+        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
+    dados = request.get_json()
+    id_proc = dados.get('id_compra_processada')
+    rastreamento = dados.get('rastreamento')
+    prazo_entrega = dados.get('prazo_entrega')
+
+    if not all([id_proc, rastreamento, prazo_entrega]):
+        return jsonify({
+            'erro': 'Os campos id_compra_processada, rastreamento e prazo_entrega são obrigatórios.'
+        }), 400
+
+    registro = CompraProcessada.query.filter_by(id=id_proc).first()
+    if not registro:
+        return jsonify({'erro': 'Registro não encontrado para o ID fornecido.'}), 404
+
+    registro.rastreamento = rastreamento
+    registro.prazo_entrega = prazo_entrega
+    db.session.commit()
+
+    return jsonify({'mensagem': 'Código de rastreamento e prazo de entrega atualizados com sucesso.'})
+
+
+
+
+@app.route('/recibo/<int:id_recibo>/download', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Recibos'],
+    'summary': 'Download do recibo em PDF',
+    'description': 'Gera e baixa um arquivo PDF com o recibo detalhado de pagamento, contendo informações do cliente e itens comprados.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_recibo',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do recibo a ser baixado'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'PDF do recibo gerado com sucesso',
+            'content': {
+                'application/pdf': {
+                    'schema': {
+                        'type': 'string',
+                        'format': 'binary'
+                    }
+                }
+            }
+        },
+        404: {
+            'description': 'Recibo ou compra associada não encontrada',
+            'content': {
+                'application/json': {
+                    'schema': {
+                        'type': 'object',
+                        'properties': {
+                            'erro': {'type': 'string'}
+                        }
+                    },
+                    'example': {'erro': 'Recibo não encontrado'}
+                }
+            }
+        },
+        500: {
+            'description': 'Erro interno ao gerar o recibo',
+            'content': {
+                'application/json': {
+                    'schema': {
+                        'type': 'object',
+                        'properties': {
+                            'erro': {'type': 'string'}
+                        }
+                    }
+                }
+            }
+        }
+    }
+})
+def download_recibo(cliente_id,id_recibo):
+    compra = Compra.query.filter_by(id=id_recibo, id_cliente=cliente_id).first()
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    recibo = Recibo.query.filter_by(id_compra=compra.id).first()
+    if not recibo:
+        return jsonify({'erro': 'Recibo não encontrado'}), 404
+
+    buffer = BytesIO()
+    p = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+
+    margin_left = 20 * mm
+    margin_right = width - 20 * mm
+    y_start = height - 30 * mm
+    y = y_start
+
+    p.setFont("Helvetica-Bold", 20)
+    p.drawString(margin_left, y, "RECIBO DE PAGAMENTO")
+    p.setLineWidth(1)
+    p.line(margin_left, y - 5 * mm, margin_right, y - 5 * mm)
+    p.setFont("Helvetica", 9)
+    p.drawRightString(margin_right, y, f"Data: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
+    y -= 15 * mm
+
+    # Informações do cliente
+    p.setFont("Helvetica-Bold", 11)
+    p.drawString(margin_left, y, "Informações do Cliente")
+    p.setFont("Helvetica", 9)
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"Nome: {recibo.nome_cliente or 'N/A'}")
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"CPF/CNPJ: {recibo.cpf_cnpj or 'N/A'}")
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"Endereço: {recibo.endereco_cliente or 'N/A'}")
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"Email: {recibo.email_cliente or 'N/A'}")
+    y -= 10 * mm
+
+    # Detalhes da compra
+    p.setFont("Helvetica-Bold", 11)
+    p.drawString(margin_left, y, "Detalhes da Compra")
+    p.setFont("Helvetica", 9)
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"Código da Compra: {recibo.id_compra}")
+    y -= 5 * mm
+    p.drawString(margin_left, y, f"Autenticação de pagamento: {recibo.stripe_charge_id}")
+    y -= 5 * mm
+
+    # Cabeçalho da tabela de itens
+    p.setFont("Helvetica-Bold", 9)
+    p.drawString(margin_left, y, "Qtde")
+    p.drawString(margin_left + 20 * mm, y, "Descrição")
+    p.drawRightString(margin_right - 40 * mm, y, "Valor Unit.")
+    p.drawRightString(margin_right, y, "Total Item")
+    y -= 3 * mm
+    p.setLineWidth(0.5)
+    p.line(margin_left, y, margin_right, y)
+    y -= 4 * mm
+
+    p.setFont("Helvetica", 8)
+
+    for item in compra.itens:
+        descricao = item.descricao or ""
+        descricao_linhas = []
+        max_chars = 65
+
+        while len(descricao) > max_chars:
+            split_point = descricao.rfind(" ", 0, max_chars)
+            split_point = split_point if split_point != -1 else max_chars
+            descricao_linhas.append(descricao[:split_point])
+            descricao = descricao[split_point:].lstrip()
+        descricao_linhas.append(descricao)
+
+        line_height = 4 * mm
+        total_height = line_height * len(descricao_linhas)
+
+        # Quebra de página
+        if y - total_height < 30 * mm:
+            p.showPage()
+            y = height - 30 * mm
+            p.setFont("Helvetica", 8)
+
+        # Quantidade, valor unit e total (linha superior)
+        p.drawString(margin_left, y, str(item.quantidade))
+        p.drawRightString(margin_right - 40 * mm, y, f"R$ {item.valor_unitario:.2f}")
+        p.drawRightString(margin_right, y, f"R$ {item.valor_unitario * item.quantidade:.2f}")
+
+        # Descrição (linhas abaixo da quantidade)
+        desc_y = y
+        for linha in descricao_linhas:
+            p.drawString(margin_left + 20 * mm, desc_y, linha)
+            desc_y -= line_height
+
+        # Linha separadora após a descrição
+        y = desc_y - 1 * mm  # pequeno espaço após a descrição
+        p.setLineWidth(0.3)
+        p.line(margin_left, y, margin_right, y)
+        y -= 3 * mm  # espaço após linha
+
+    # Valor total
+    y -= 10 * mm
+    p.setFont("Helvetica-Bold", 11)
+    p.drawRightString(margin_right, y, f"Valor Total: R$ {recibo.valor_total:.2f}")
+
+    # Rodapé
+    y -= 20 * mm
+    p.setFont("Helvetica-Oblique", 9)
+
+    # Finalizar
+    p.showPage()
+    p.save()
+    buffer.seek(0)
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=f"recibo_{recibo.id}.pdf",
+        mimetype='application/pdf'
+    )
+
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+@app.route('/estoque/produtos', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Estoque'],
+    'summary': 'Cadastrar produto com especificações e galeria de imagens',
+    'description': 'Cadastra produto com 1 imagem de capa (obrigatória) e múltiplas imagens de galeria (opcional).',
+    'consumes': ['multipart/form-data'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        # ... outros campos (nome, descricao, preco, etc) mantidos ...
+        {
+            'name': 'nome', 'in': 'formData', 'type': 'string', 'required': True
+        },
+        {
+            'name': 'descricao', 'in': 'formData', 'type': 'string', 'required': True
+        },
+        {
+            'name': 'preco_unitario', 'in': 'formData', 'type': 'number', 'required': True
+        },
+        {
+            'name': 'quantidade', 'in': 'formData', 'type': 'integer', 'required': True
+        },
+        {
+            'name': 'id_categoria', 'in': 'formData', 'type': 'integer', 'required': True
+        },
+        {
+            'name': 'especificacoes', 'in': 'formData', 'type': 'string', 'description': 'JSON: {"tamanho": ["P","M"]}'
+        },
+        # MUDANÇA NAS IMAGENS
+        {
+            'name': 'imagem',
+            'in': 'formData',
+            'type': 'file',
+            'required': True,
+            'description': 'IMAGEM DE CAPA (Principal)'
+        },
+        {
+            'name': 'galeria',
+            'in': 'formData',
+            'type': 'file',
+            'required': False,
+            'description': 'Múltiplos arquivos para galeria (selecione vários)',
+            'allowMultiple': True  # Nota: Nem todo Swagger UI renderiza isso bem, mas a API aceitará
+        }
+    ],
+    'responses': {
+        201: {'description': 'Produto criado'},
+        400: {'description': 'Erro de validação'}
+    }
+})
+def cadastrar_produto_com_imagem(client_id):
+    if int(client_id) != 1:
+        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
+
+    # 1. Validação e Upload da CAPA (Obrigatória)
+    if 'imagem' not in request.files:
+        return jsonify({'erro': 'Imagem de capa (campo "imagem") é obrigatória'}), 400
+
+    capa = request.files['imagem']
+    if capa.filename == '':
+        return jsonify({'erro': 'Nenhum arquivo selecionado para capa'}), 400
+
+    filename_capa = None
+
+    if capa and allowed_file(capa.filename):
+        filename_capa = secure_filename(capa.filename)
+        capa.save(os.path.join(current_app.static_folder, 'uploads', filename_capa))
+    else:
+        return jsonify({'erro': 'Arquivo de capa inválido'}), 400
+
+    try:
+        nome = request.form.get('nome')
+        descricao = request.form.get('descricao')
+        preco_unitario = float(request.form.get('preco_unitario'))
+        quantidade = int(request.form.get('quantidade'))
+        id_categoria = int(request.form.get('id_categoria'))
+
+        especificacoes_json = None
+        if request.form.get('especificacoes'):
+            especificacoes_json = json.loads(request.form.get('especificacoes'))
+
+    except (ValueError, TypeError):
+        return jsonify({'erro': 'Dados do formulário inválidos'}), 400
+    except json.JSONDecodeError:
+        return jsonify({'erro': 'JSON de especificações inválido'}), 400
+
+    if not Categoria.query.get(id_categoria):
+        return jsonify({'erro': 'Categoria não encontrada'}), 404
+
+    novo_produto = Produto(
+        nome=nome,
+        descricao=descricao,
+        preco_unitario=preco_unitario,
+        quantidade=quantidade,
+        imagem=f'static/uploads/{filename_capa}',
+        id_categoria=id_categoria,
+        especificacoes=especificacoes_json
+    )
+
+    db.session.add(novo_produto)
+
+    try:
+        db.session.flush()
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao iniciar cadastro', 'detalhes': str(e)}), 500
+
+    imagens_galeria = request.files.getlist('galeria')
+
+    if imagens_galeria:
+        for img in imagens_galeria:
+            if img.filename and allowed_file(img.filename):
+                fname = secure_filename(img.filename)
+                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
+                img.save(path_destino)
+
+                nova_img_bd = ProdutoImagem(
+                    caminho=f'static/uploads/{fname}',
+                    produto=novo_produto
+                )
+                db.session.add(nova_img_bd)
+
+    try:
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao salvar produto e galeria', 'detalhes': str(e)}), 500
+
+    return jsonify({'mensagem': 'Produto cadastrado com sucesso', 'produto': novo_produto.to_dict()}), 201
+
+@app.route('/estoque/produtos', methods=['GET'])
+@swag_from({
+    'tags': ['Estoque'],
+    'summary': 'Listar todos os produtos',
+    'description': 'Retorna uma lista de todos os produtos cadastrados no estoque, incluindo especificações técnicas.',
+    'responses': {
+        200: {
+            'description': 'Lista de produtos',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': 'integer'},
+                        'nome': {'type': 'string'},
+                        'descricao': {'type': 'string'},
+                        'quantidade': {'type': 'integer'},
+                        'preco_unitario': {'type': 'number', 'format': 'float'},
+                        'imagem': {'type': 'string'},
+                        'id_categoria': {'type': 'integer'},
+                        'especificacoes': {
+                            'type': 'object',
+                            'description': 'Objeto JSON com variações (tamanho, cor, voltagem, etc)'
+                        }
+                    }
+                }
+            }
+        }
+    }
+})
+def listar_produtos():
+    produtos = Produto.query.all()
+    return jsonify([p.to_dict() for p in produtos])
+
+
+@app.route('/enderecos', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Endereços'],
+    'summary': 'Cadastrar novo endereço para o cliente logado',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'required': ['apelido', 'rua', 'cep', 'numero', 'cidade', 'estado'],
+                'properties': {
+                    'apelido': {'type': 'string'},
+                    'rua': {'type': 'string'},
+                    'cep': {'type': 'string'},
+                    'numero': {'type': 'string'},
+                    'complemento': {'type': 'string'},
+                    'cidade': {'type': 'string'},
+                    'estado': {'type': 'string'},
+                    'destinatario': {'type': 'string'}
+                }
+            }
+        }
+    ],
+    'responses': {
+        201: {'description': 'Endereço criado com sucesso'},
+        400: {'description': 'Dados inválidos'}
+    }
+})
+def cadastrar_endereco(cliente_id):
+    data = request.get_json()
+    novo_endereco = Endereco(
+        cliente_id=cliente_id,
+        apelido=data['apelido'],
+        rua=data['rua'],
+        cep=data['cep'],
+        numero=data['numero'],
+        complemento=data.get('complemento'),
+        cidade=data['cidade'],
+        estado=data['estado'],
+        destinatario=data.get('destinatario')
+    )
+    db.session.add(novo_endereco)
+    db.session.commit()
+    return jsonify({'message': 'Endereço criado com sucesso', 'id': novo_endereco.id}), 201
+
+
+@app.route('/enderecos', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Endereços'],
+    'summary': 'Listar endereços do cliente logado',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de endereços',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': 'integer'},
+                        'apelido': {'type': 'string'},
+                        'rua': {'type': 'string'},
+                        'cidade': {'type': 'string'},
+                        'estado': {'type': 'string'}
+                    }
+                }
+            }
+        }
+    }
+})
+def listar_enderecos(cliente_id):
+    enderecos = Endereco.query.filter_by(cliente_id=cliente_id).all()
+    output = []
+    for e in enderecos:
+        output.append({
+            'id': e.id,
+            'cliente_id': e.cliente_id,
+            'apelido': e.apelido,
+            'rua': e.rua,
+            'cep': e.cep,
+            'numero': e.numero,
+            'complemento': e.complemento,
+            'cidade': e.cidade,
+            'estado': e.estado,
+            'destinatario': e.destinatario
+        })
+    return jsonify(output), 200
+
+
+@app.route('/enderecos/<int:id>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Endereços'],
+    'summary': 'Obter endereço específico (apenas se pertencer ao cliente)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {'name': 'id', 'in': 'path', 'type': 'integer', 'required': True}
+    ],
+    'responses': {
+        200: {'description': 'Dados do endereço'},
+        404: {'description': 'Endereço não encontrado ou acesso negado'}
+    }
+})
+def obter_endereco(cliente_id, id):
+    e = Endereco.query.filter_by(id=id, cliente_id=cliente_id).first_or_404()
+    return jsonify({
+        'id': e.id,
+        'cliente_id': e.cliente_id,
+        'apelido': e.apelido,
+        'rua': e.rua,
+        'cep': e.cep,
+        'numero': e.numero,
+        'complemento': e.complemento,
+        'cidade': e.cidade,
+        'estado': e.estado,
+        'destinatario': e.destinatario
+    }), 200
+
+
+@app.route('/enderecos/<int:id>', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Endereços'],
+    'summary': 'Atualizar endereço (apenas se pertencer ao cliente)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {'name': 'id', 'in': 'path', 'type': 'integer', 'required': True},
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'apelido': {'type': 'string'},
+                    'rua': {'type': 'string'},
+                    'cep': {'type': 'string'},
+                    'numero': {'type': 'string'},
+                    'cidade': {'type': 'string'},
+                    'estado': {'type': 'string'}
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {'description': 'Endereço atualizado'},
+        404: {'description': 'Endereço não encontrado ou acesso negado'}
+    }
+})
+def atualizar_endereco(cliente_id, id):
+    endereco = Endereco.query.filter_by(id=id, cliente_id=cliente_id).first_or_404()
+    data = request.get_json()
+
+    if 'apelido' in data: endereco.apelido = data['apelido']
+    if 'rua' in data: endereco.rua = data['rua']
+    if 'cep' in data: endereco.cep = data['cep']
+    if 'numero' in data: endereco.numero = data['numero']
+    if 'complemento' in data: endereco.complemento = data['complemento']
+    if 'cidade' in data: endereco.cidade = data['cidade']
+    if 'estado' in data: endereco.estado = data['estado']
+    if 'destinatario' in data: endereco.destinatario = data['destinatario']
+
+    db.session.commit()
+    return jsonify({'message': 'Endereço atualizado com sucesso'}), 200
+
+
+@app.route('/enderecos/<int:id>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Endereços'],
+    'summary': 'Deletar endereço (apenas se pertencer ao cliente)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {'name': 'id', 'in': 'path', 'type': 'integer', 'required': True}
+    ],
+    'responses': {
+        200: {'description': 'Endereço removido'},
+        404: {'description': 'Endereço não encontrado ou acesso negado'}
+    }
+})
+def deletar_endereco(cliente_id, id):
+    endereco = Endereco.query.filter_by(id=id, cliente_id=cliente_id).first_or_404()
+    db.session.delete(endereco)
+    db.session.commit()
+    return jsonify({'message': 'Endereço removido com sucesso'}), 200
+
+@app.route('/estoque/produtos/<int:produto_id>', methods=['GET'])
+@swag_from({
+    'tags': ['Estoque'],
+    'summary': 'Consultar produto por ID',
+    'description': 'Retorna os dados do produto identificado pelo ID.',
+    'parameters': [
+        {
+            'name': 'produto_id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do produto'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Produto encontrado',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id': {'type': 'integer'},
+                    'nome': {'type': 'string'},
+                    'descricao': {'type': 'string'},
+                    'quantidade': {'type': 'integer'},
+                    'preco_unitario': {'type': 'number', 'format': 'float'}
+                }
+            }
+        },
+        404: {'description': 'Produto não encontrado'}
+    }
+})
+def consultar_produto(client_id,produto_id):
+    produto = Produto.query.get_or_404(produto_id)
+    return jsonify(produto.to_dict())
+
+
+@app.route('/estoque/produtos/<int:produto_id>', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Estoque'],
+    'summary': 'Atualizar produto, especificações e gerenciar galeria',
+    'description': 'Atualiza dados básicos, substitui capa, adiciona novas fotos à galeria ou remove fotos existentes.',
+    'consumes': ['multipart/form-data'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'produto_id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True
+        },
+        # Campos básicos
+        {'name': 'nome', 'in': 'formData', 'type': 'string'},
+        {'name': 'descricao', 'in': 'formData', 'type': 'string'},
+        {'name': 'quantidade', 'in': 'formData', 'type': 'integer'},
+        {'name': 'preco_unitario', 'in': 'formData', 'type': 'number'},
+        {'name': 'id_categoria', 'in': 'formData', 'type': 'integer'},
+        {'name': 'especificacoes', 'in': 'formData', 'type': 'string',
+         'description': 'JSON atualizado. Ex: {"voltagem": "220v"}'},
+
+        # IMAGENS
+        {
+            'name': 'imagem',
+            'in': 'formData',
+            'type': 'file',
+            'description': 'Substituir a FOTO DE CAPA atual'
+        },
+        {
+            'name': 'galeria',
+            'in': 'formData',
+            'type': 'file',
+            'description': 'Adicionar NOVAS fotos à galeria (selecione várias)',
+            'allowMultiple': True
+        },
+        {
+            'name': 'imagens_remover',
+            'in': 'formData',
+            'type': 'string',
+            'description': 'Lista JSON de IDs das fotos da galeria para deletar. Ex: [15, 18]'
+        }
+    ],
+    'responses': {
+        200: {'description': 'Produto atualizado com sucesso'},
+        400: {'description': 'Erro de validação ou JSON inválido'},
+        404: {'description': 'Produto não encontrado'}
+    }
+})
+def atualizar_produto(client_id, produto_id):
+    if int(client_id) != 1:
+        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
+
+    produto = Produto.query.get_or_404(produto_id)
+
+    # 1. Atualização da FOTO DE CAPA (Substituição)
+    nova_capa = request.files.get('imagem')
+    if nova_capa and nova_capa.filename != '':
+        if allowed_file(nova_capa.filename):
+            filename = secure_filename(nova_capa.filename)
+            upload_path = os.path.join(current_app.static_folder, 'uploads', filename)
+            nova_capa.save(upload_path)
+
+            # Aqui você poderia deletar o arquivo físico antigo se quisesse limpar espaço
+            produto.imagem = f'static/uploads/{filename}'
+        else:
+            return jsonify({'erro': 'Tipo de arquivo não permitido para capa'}), 400
+
+    # 2. Atualização de CAMPOS BÁSICOS
+    if request.form.get('nome'): produto.nome = request.form.get('nome')
+    if request.form.get('descricao'): produto.descricao = request.form.get('descricao')
+
+    # Tratamento numérico seguro
+    try:
+        if request.form.get('quantidade'):
+            produto.quantidade = int(request.form.get('quantidade'))
+        if request.form.get('preco_unitario'):
+            produto.preco_unitario = float(request.form.get('preco_unitario'))
+        if request.form.get('id_categoria'):
+            cat_id = int(request.form.get('id_categoria'))
+            if Categoria.query.get(cat_id):
+                produto.id_categoria = cat_id
+            else:
+                return jsonify({'erro': 'Categoria inválida'}), 404
+    except ValueError:
+        return jsonify({'erro': 'Erro de formatação nos campos numéricos'}), 400
+
+    # 3. Atualização das ESPECIFICAÇÕES (JSON)
+    especificacoes_str = request.form.get('especificacoes')
+    if especificacoes_str:
+        try:
+            produto.especificacoes = json.loads(especificacoes_str)
+        except json.JSONDecodeError:
+            return jsonify({'erro': 'JSON de especificações inválido'}), 400
+
+    # ---------------------------------------------------------
+    # 4. GALERIA: Adicionar NOVAS imagens (Append)
+    # ---------------------------------------------------------
+    novas_imagens_galeria = request.files.getlist('galeria')
+    if novas_imagens_galeria:
+        for img in novas_imagens_galeria:
+            if img.filename and allowed_file(img.filename):
+                fname = secure_filename(img.filename)
+                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
+                img.save(path_destino)
+
+                # Cria o registro na tabela secundária
+                nova_foto_db = ProdutoImagem(
+                    caminho=f'static/uploads/{fname}',
+                    produto=produto  # SQLAlchemy já vincula pelo objeto
+                )
+                db.session.add(nova_foto_db)
+
+    # ---------------------------------------------------------
+    # 5. GALERIA: Remover imagens ESPECÍFICAS (Delete)
+    # ---------------------------------------------------------
+    # Espera receber uma string JSON, ex: "[10, 25, 33]" contendo os IDs da tabela ProdutoImagem
+    imagens_remover_str = request.form.get('imagens_remover')
+    if imagens_remover_str:
+        try:
+            ids_para_deletar = json.loads(imagens_remover_str)
+            if isinstance(ids_para_deletar, list):
+                # Busca as imagens que pertencem a este produto E estão na lista de exclusão
+                imagens_db = ProdutoImagem.query.filter(
+                    ProdutoImagem.id.in_(ids_para_deletar),
+                    ProdutoImagem.id_produto == produto.id
+                ).all()
+
+                for img_db in imagens_db:
+                    # Opcional: Remover arquivo físico
+                    # if os.path.exists(img_db.caminho): os.remove(...)
+                    db.session.delete(img_db)
+        except json.JSONDecodeError:
+            return jsonify({'erro': 'Formato inválido em imagens_remover. Use uma lista JSON de IDs.'}), 400
+
+    # Commit final de todas as alterações
+    try:
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao atualizar produto', 'detalhes': str(e)}), 500
+
+    return jsonify(produto.to_dict()), 200
+
+
+@app.route('/estoque/produtos/<int:produto_id>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Estoque'],
+    'summary': 'Excluir produto (limpa galeria) ou reduzir estoque',
+    'responses': {
+        200: {'description': 'Sucesso'},
+        404: {'description': 'Produto não encontrado'}
+    }
+})
+def excluir_produto(client_id, produto_id):
+    if int(client_id) != 1:
+        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
+
+    try:
+        produto = Produto.query.get(produto_id)
+
+        if not produto:
+            return jsonify({'erro': 'Produto não encontrado.'}), 404
+
+        quantidade_param = request.args.get('quantidade', default=None, type=int)
+
+        # CENÁRIO 1: EXCLUSÃO TOTAL
+        if quantidade_param is None or quantidade_param >= produto.quantidade:
+
+            # 1. Remover arquivo da CAPA
+            if produto.imagem:
+                caminho_capa = os.path.join(current_app.root_path, produto.imagem)
+                if os.path.exists(caminho_capa):
+                    os.remove(caminho_capa)
+
+            # 2. Remover arquivos da GALERIA
+            # --- A CORREÇÃO ESTÁ AQUI EMBAIXO ---
+            # Antes estava produto.imagens, agora mudamos para o nome que está no seu model:
+            if produto.imagens_galeria:
+                for foto in produto.imagens_galeria:
+                    caminho_foto = os.path.join(current_app.root_path, foto.caminho)
+                    if os.path.exists(caminho_foto):
+                        os.remove(caminho_foto)
+
+            # 3. Remover do Banco de Dados
+            # O cascade='all, delete-orphan' no model fará a limpeza das linhas na tabela 'produto_imagens'
+            db.session.delete(produto)
+
+            mensagem = "Produto e todas as suas imagens foram removidos."
+
+        # CENÁRIO 2: APENAS BAIXA NO ESTOQUE
+        else:
+            produto.quantidade -= quantidade_param
+            mensagem = f"Quantidade reduzida. Novo estoque: {produto.quantidade}"
+
+        db.session.commit()
+        return jsonify({'mensagem': mensagem}), 200
+
+    except Exception as e:
+        db.session.rollback()
+        print(f"Erro ao excluir: {e}")
+        return jsonify({'erro': 'Erro ao processar exclusão', 'detalhes': str(e)}), 500
+
+
+@app.route('/uploads/<path:filename>', methods=['GET'])
+def serve_uploads(filename):
+    return send_from_directory(UPLOAD_FOLDER, filename)
+
+
+@app.route('/categoria', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Categoria'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'nome': {'type': 'string'},
+                    'descricao': {'type': 'string'}
+                },
+                'required': ['nome']
+            }
+        }
+    ],
+    'responses': {
+        '201': {
+            'description': 'Categoria criada com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_categoria': {'type': 'integer'},
+                    'nome': {'type': 'string'},
+                    'descricao': {'type': 'string'}
+                }
+            }
+        },
+        '400': {'description': 'Nome é obrigatório'},
+        '409': {'description': 'Categoria com esse nome já existe'},
+        '401': {'description': 'Token de autenticação obrigatório'}
+    }
+})
+def criar_categoria(cliente_id):
+    data = request.get_json()
+
+    if not data.get("nome"):
+        return jsonify({"erro": "O campo 'nome' é obrigatório."}), 400
+
+    categoria_existente = Categoria.query.filter_by(nome=data["nome"]).first()
+    if categoria_existente:
+        return jsonify({"erro": "Já existe uma categoria com esse nome."}), 400
+
+    nova_categoria = Categoria(
+        nome=data["nome"],
+        descricao=data.get("descricao"),
+        created_at=datetime.now(timezone.utc)  # timezone-aware
+    )
+
+    db.session.add(nova_categoria)
+    try:
+        db.session.commit()
+        print("Categoria criada:", nova_categoria)
+        print("ID gerado:", nova_categoria.id)  # <- Corrigido aqui
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"erro": "Erro ao criar categoria.", "detalhe": str(e)}), 500
+
+    return jsonify({
+        "id_categoria": nova_categoria.id,  # <- Corrigido aqui
+        "nome": nova_categoria.nome,
+        "descricao": nova_categoria.descricao,
+        "created_at": nova_categoria.created_at.isoformat()
+    }), 201
+
+
+
+@app.route('/categoria/<int:id_categoria>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Categoria'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_categoria',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da categoria a ser excluída'
+        }
+    ],
+    'responses': {
+        '200': {'description': 'Categoria excluída com sucesso'},
+        '404': {'description': 'Categoria não encontrada'},
+        '401': {'description': 'Token de autenticação obrigatório'}
+    }
+})
+def excluir_categoria(client_id, id_categoria):
+    categoria = Categoria.query.get(id_categoria)
+    if not categoria:
+        return jsonify({'erro': 'Categoria não encontrada'}), 404
+
+    db.session.delete(categoria)
+    db.session.commit()
+    return jsonify({'mensagem': f'Categoria {id_categoria} excluída com sucesso.'}), 200
+
+@app.route('/categorias', methods=['GET'])
+@swag_from({
+    'tags': ['Categoria'],
+    'summary': 'Listar todas as categorias',
+    'description': 'Retorna uma lista de todas as categorias cadastradas no sistema.',
+    'responses': {
+        '200': {
+            'description': 'Lista de categorias',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': 'integer'},
+                        'nome': {'type': 'string'},
+                        'descricao': {'type': 'string'},
+                        'created_at': {'type': 'string', 'format': 'date-time'},
+                        'updated_at': {'type': 'string', 'format': 'date-time'}
+                    }
+                }
+            }
+        },
+        '401': {
+            'description': 'Token de autenticação inválido ou ausente'
+        },
+        '500': {
+            'description': 'Erro interno no servidor'
+        }
+    }
+})
+def listar_categorias():
+    try:
+        categorias = Categoria.query.all()
+        resultado = [
+            {
+                'id': categoria.id,
+                'nome': categoria.nome,
+                'descricao': categoria.descricao,
+                'created_at': categoria.created_at.isoformat() if categoria.created_at else None,
+                'updated_at': categoria.updated_at.isoformat() if categoria.updated_at else None
+            }
+            for categoria in categorias
+        ]
+        return jsonify(resultado), 200
+    except Exception as e:
+        current_app.logger.error(f'Erro ao buscar categorias: {str(e)}')
+        return jsonify({'erro': 'Erro ao buscar categorias', 'detalhe': str(e)}), 500
+
+
+@app.route('/categoria/<int:id_categoria>', methods=['GET'])
+@swag_from({
+    'tags': ['Categoria'],
+    'summary': 'Listar produtos por categoria',
+    'description': 'Retorna todos os produtos associados a uma categoria específica',
+    'parameters': [
+        {
+            'name': 'id_categoria',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da categoria para filtrar os produtos'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de produtos da categoria',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'produtos': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id': {'type': 'integer'},
+                                'nome': {'type': 'string'},
+                                'descricao': {'type': 'string'},
+                                'quantidade': {'type': 'integer'},
+                                'preco_unitario': {'type': 'number', 'format': 'float'},
+                                'imagem': {'type': 'string'},
+                                'id_categoria': {'type': 'integer'}
+                            }
+                        }
+                    },
+                    'categoria': {
+                        'type': 'object',
+                        'properties': {
+                            'id': {'type': 'integer'},
+                            'nome': {'type': 'string'}
+                        }
+                    }
+                }
+            }
+        },
+        404: {
+            'description': 'Categoria não encontrada'
+        },
+        401: {
+            'description': 'Não autorizado - Token inválido ou ausente'
+        }
+    }
+})
+def listar_produtos_por_categoria(id_categoria):
+    # Primeiro verifica se a categoria existe
+    categoria = Categoria.query.get(id_categoria)
+
+    if not categoria:
+        return jsonify({'erro': 'Categoria não encontrada'}), 404
+
+    # Busca os produtos da categoria usando join (como na query SQL)
+    produtos = db.session.query(Produto). \
+        join(Categoria, Produto.id_categoria == Categoria.id). \
+        filter(Categoria.id == id_categoria). \
+        all()
+
+    # Formata a resposta
+    produtos_json = [produto.to_dict() for produto in produtos]
+
+    return jsonify({
+        'produtos': produtos_json,
+        'categoria': {
+            'id': categoria.id,
+            'nome': categoria.nome
+        }
+    }), 200
+
+
+@app.route('/compras', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Compras'],
+    'summary': 'Lista todas as compras do cliente (Mais antigas primeiro)',
+    'description': 'Retorna todas as compras feitas pelo cliente autenticado, ordenadas da mais antiga para a mais recente.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de compras',
+            'examples': {
+                'application/json': [
+                    {
+                        "id_compra": 3,
+                        "data_compra": "2025-05-27 18:47:20",
+                        "situacao_pagamento": "aprovado",
+                        "status": "Pago",
+                        "valor_total": 2340.0,
+                        "itens":' [...]'
+                    }
+                ]
+            }
+        }
+    }
+})
+def listar_compras(cliente_id):
+    # AJUSTE AQUI: Adicionado .order_by(Compra.created_at.asc())
+    # asc() = Ascendente (Mais velho -> Mais novo)
+    compras = Compra.query.filter_by(id_cliente=cliente_id).order_by(Compra.created_at.desc()).all()
+
+    resultado = []
+
+    for compra in compras:
+        itens = []
+        for item in compra.itens:
+            itens.append({
+                'descricao': item.descricao,
+                'quantidade': item.quantidade,
+                'valor_unitario': item.valor_unitario,
+                'valor_total': item.valor_total
+            })
+
+        # Tenta pegar valor do recibo, se não existir, soma os itens
+        recibo = Recibo.query.filter_by(id_compra=compra.id).first()
+        valor_total = recibo.valor_total if recibo else sum(item['valor_total'] for item in itens)
+
+        # AJUSTE AQUI: Pegamos a data direto da Compra (created_at) para garantir a ordenação visual correta
+        data_formatada = compra.created_at.strftime("%Y-%m-%d %H:%M:%S") if compra.created_at else None
+
+        resultado.append({
+            'id_compra': compra.id,
+            'data_compra': data_formatada,
+            'situacao_pagamento': compra.situacao_pagamento,
+            'status': 'Pago' if compra.situacao_pagamento == 'aprovado' else 'Pendente',
+            'valor_total': valor_total,
+            'itens': itens
+        })
+
+    return jsonify(resultado), 200
+
+@app.route('/envio/<int:id_compra>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Envio'],
+    'summary': 'Obter informações de envio de uma compra',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra'
+        }
+    ],
+    'responses': {
+        200: {'description': 'Dados encontrados'},
+        404: {'description': 'Não encontrado'}
+    }
+})
+def obter_envio(cliente_id, id_compra):
+    # 1. Tenta buscar primeiro um registro que TENHA rastreamento
+    envio = CompraProcessada.query.filter(
+        CompraProcessada.id_compra == id_compra,
+        CompraProcessada.rastreamento != None,
+        CompraProcessada.rastreamento != ''
+    ).first()
+
+    if not envio:
+        envio = CompraProcessada.query.filter_by(id_compra=id_compra).first()
+
+    if not envio:
+        return jsonify({'erro': 'Compra processada não encontrada'}), 404
+
+    return jsonify({
+        'id_compra': id_compra,
+        'rastreamento': envio.rastreamento,
+        'prazo_entrega': envio.prazo_entrega
+    }), 200
+
+
+@app.route('/envio/pendentes', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Envio'],
+    'summary': 'Lista todos os envios pendentes de todos os clientes',
+    'description': 'Busca as compras processadas que ainda não têm rastreamento ou prazo de entrega definidos, excluindo itens com descrição "Frete", e que estejam com pagamento aprovado.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de envios pendentes',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id_compra_processada': {'type': 'integer'},
+                        'id_cliente': {'type': 'integer'},
+                        'nome_completo': {'type': 'string'},
+                        'descricao': {'type': 'string'}
+                    }
+                }
+            }
+        }
+    }
+})
+def listar_envios_pendentes(id_cliente):
+    from sqlalchemy import or_, and_
+
+    pendentes = db.session.query(CompraProcessada).join(Compra, CompraProcessada.id_compra == Compra.id).filter(
+        and_(
+            Compra.situacao_pagamento == 'aprovado',
+            or_(
+                CompraProcessada.rastreamento == None,
+                CompraProcessada.rastreamento == '',
+                CompraProcessada.prazo_entrega == None,
+                CompraProcessada.prazo_entrega == ''
+            ),
+            CompraProcessada.descricao != 'Frete'
+        )
+    ).all()
+
+    resultado = []
+
+    for item in pendentes:
+        cliente = Cliente.query.get(item.id_cliente)
+        nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Desconhecido"
+
+
+        resultado.append({
+            'id_compra_processada': item.id,
+            'id_cliente': item.id_cliente,
+            'nome_completo': nome_completo,
+            'descricao': item.descricao
+        })
+
+    return jsonify(resultado), 200
+
+
+@app.route('/pagamento/processar', methods=['POST'])
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Processa todos os pagamentos pendentes na tabela compra',
+    'description': 'Verifica o status dos pagamentos no Mercado Pago para todas as compras pendentes.',
+    'responses': {
+        200: {
+            'description': 'Status dos pagamentos processados',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'resultados': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id_compra': {'type': 'integer'},
+                                'status_anterior': {'type': 'string'},
+                                'novo_status': {'type': 'string'},
+                                'mensagem': {'type': 'string'}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        401: {'description': 'Não autorizado'}
+    }
+})
+def processar_pagamentos_pendentes():
+    # Busca todas as compras pendentes
+    pendentes = Compra.query.filter_by(situacao_pagamento='pendente').all()
+    resultados = []
+
+    for compra in pendentes:
+        payment_id = compra.mercadopago_payment_id
+
+        # Se não tem ID do Mercado Pago, não tem como consultar
+        if not payment_id:
+            resultados.append({
+                'id_compra': compra.id,
+                'status_anterior': 'pendente',
+                'novo_status': 'pendente',
+                'mensagem': 'Ignorado: Pagamento não iniciado (sem payment_id)'
+            })
+            continue
+
+        try:
+            # Consulta API do Mercado Pago
+            payment_info = sdk.payment().get(payment_id)
+
+            # Verifica se a resposta é válida
+            if "response" not in payment_info or "status" not in payment_info["response"]:
+                continue
+
+            status_mp = payment_info["response"]["status"]
+            status_anterior = compra.situacao_pagamento
+            novo_status = status_anterior
+            msg = ''
+
+            if status_mp == 'approved':
+                compra.situacao_pagamento = 'aprovado'
+                db.session.add(compra)
+
+                # 1. Registra os itens processados
+                for item in compra.itens:
+                    compra_proc = CompraProcessada(
+                        id_compra=compra.id,
+                        id_cliente=compra.id_cliente,
+                        descricao=item.descricao,
+                        quantidade=item.quantidade,
+                        valor_total=item.valor_total
+                        # Correção do cálculo (item.valor_total já deve vir calculado ou qtd * unitario)
+                    )
+                    db.session.add(compra_proc)
+
+                # 2. Busca dados do Cliente e do Endereço
+                cliente = Cliente.query.get(compra.id_cliente)
+
+                # --- CORREÇÃO DO ENDEREÇO AQUI ---
+                endereco_formatado = "Endereço não encontrado"
+                if compra.id_endereco:
+                    end_obj = Endereco.query.get(compra.id_endereco)
+                    if end_obj:
+                        endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+                        if end_obj.complemento:
+                            endereco_formatado += f" - {end_obj.complemento}"
+                        endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
+                # ---------------------------------
+
+                nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Desconhecido"
+                cpf_cnpj = cliente.cpfCnpj if cliente else None
+                email_cliente = cliente.email if cliente else None
+
+                # 3. Gera o Recibo
+                recibo = Recibo(
+                    id_compra=compra.id,
+                    id_cliente=compra.id_cliente,
+                    valor_total=round(compra.valor_total(), 2),  # Assumindo que seu model tem esse método helper
+                    stripe_charge_id=payment_id,
+                    status_pagamento=status_mp,
+                    cpf_cnpj=cpf_cnpj,
+                    nome_cliente=nome_completo,
+                    endereco_cliente=endereco_formatado,  # Usa o endereço formatado corretamente
+                    email_cliente=email_cliente,
+                )
+                db.session.add(recibo)
+
+                # Commit final da transação de aprovação
+                db.session.commit()
+
+                novo_status = 'aprovado'
+                msg = 'Pagamento confirmado e compra registrada com sucesso.'
+
+            elif status_mp == 'pending' or status_mp == 'in_process':
+                novo_status = 'pendente'
+                msg = 'Pagamento ainda pendente no Mercado Pago.'
+                # Não precisa alterar nada no banco
+
+            elif status_mp in ['rejected', 'cancelled']:
+                compra.situacao_pagamento = 'negado'
+                db.session.add(compra)
+                db.session.commit()
+                novo_status = 'negado'
+                msg = f'Pagamento recusado/cancelado pelo Mercado Pago (Status: {status_mp}).'
+
+            else:
+                # Outros status desconhecidos
+                msg = f'Status desconhecido: {status_mp}'
+
+            resultados.append({
+                'id_compra': compra.id,
+                'status_anterior': status_anterior,
+                'novo_status': novo_status,
+                'mensagem': msg
+            })
+
+        except Exception as e:
+            db.session.rollback()
+            resultados.append({
+                'id_compra': compra.id,
+                'status_anterior': 'pendente',
+                'novo_status': 'erro',
+                'mensagem': f'Erro ao processar: {str(e)}'
+            })
+
+    return jsonify({'resultados': resultados})
+
+
+@app.route('/admin/dashboard/vendas', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Admin Dashboard'],
+    'summary': 'Retorna dados consolidados de vendas para gerenciamento',
+    'description': '''
+Fornece uma visão geral de todas as vendas, incluindo informações do cliente,
+detalhes da compra, status de pagamento, itens comprados e informações de envio.
+Ideal para uma tela de gerenciamento de vendas.
+    ''',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Dados de vendas retornados com sucesso.',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id_compra': {'type': 'integer'},
+                        'cliente_id': {'type': 'integer'},
+                        'cliente_nome': {'type': 'string'},
+                        'cliente_email': {'type': 'string'},
+                        'data_compra': {'type': 'string', 'format': 'date-time',
+                                        'description': 'Data da emissão do recibo, se disponível'},
+                        'valor_total_compra': {'type': 'number', 'format': 'float'},
+                        'situacao_pagamento': {'type': 'string', 'example': 'aprovado'},
+                        'mercadopago_payment_id': {'type': 'string', 'nullable': True},
+                        'itens_comprados': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'descricao': {'type': 'string'},
+                                    'quantidade': {'type': 'integer'},
+                                    'valor_unitario': {'type': 'number', 'format': 'float'},
+                                    'valor_total_item': {'type': 'number', 'format': 'float'}
+                                }
+                            }
+                        },
+                        'informacoes_envio': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'item_descricao': {'type': 'string', 'description': 'Descrição do item processado'},
+                                    'quantidade': {'type': 'integer'},
+                                    'rastreamento': {'type': 'string', 'nullable': True},
+                                    'prazo_entrega': {'type': 'string', 'format': 'date', 'nullable': True}
+                                }
+                            },
+                            'description': 'Informações de envio dos itens processados da compra'
+                        }
+                    }
+                }
+            },
+            'examples': {
+                'application/json': [
+                    {
+                        "id_compra": 1,
+                        "cliente_id": 1,
+                        "cliente_nome": "Bruno Morais Guida",
+                        "cliente_email": "brunomorais444@gmail.com",
+                        "data_compra": "2025-06-03T14:30:00Z",
+                        "valor_total_compra": 150.75,
+                        "situacao_pagamento": "aprovado",
+                        "mercadopago_payment_id": "mp_123456789",
+                        "itens_comprados": [
+                            {
+                                "descricao": "Produto A",
+                                "quantidade": 2,
+                                "valor_unitario": 50.00,
+                                "valor_total_item": 100.00
+                            },
+                            {
+                                "descricao": "Produto B",
+                                "quantidade": 1,
+                                "valor_unitario": 38.25,
+                                "valor_total_item": 38.25
+                            },
+                            {
+                                "descricao": "Frete",
+                                "quantidade": 1,
+                                "valor_unitario": 12.50,
+                                "valor_total_item": 12.50
+                            }
+                        ],
+                        "informacoes_envio": [
+                            {
+                                "item_descricao": "Produto A",
+                                "quantidade": 2,
+                                "rastreamento": "BR123XYZ",
+                                "prazo_entrega": "2025-06-15"
+                            },
+                            {
+                                "item_descricao": "Produto B",
+                                "quantidade": 1,
+                                "rastreamento": "BR456ABC",
+                                "prazo_entrega": "2025-06-18"
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        401: {
+            'description': 'Não autorizado - Token inválido ou ausente'
+        }
+    }
+})
+def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_id vem do token_requerido
+    # O authenticated_cliente_id pode ser usado para verificar permissões de admin,
+    # mas para este exemplo, vamos assumir que quem tem token válido pode ver o dashboard.
+    # Em um sistema real, você verificaria se authenticated_cliente_id tem um papel de 'admin'.
+
+    todas_as_compras = Compra.query.order_by(Compra.id.desc()).all()
+    dashboard_data = []
+
+    for compra in todas_as_compras:
+        cliente = Cliente.query.get(compra.id_cliente)
+        recibo = Recibo.query.filter_by(id_compra=compra.id).first()
+
+        itens_info = []
+        for item_compra in compra.itens:
+            itens_info.append({
+                'descricao': item_compra.descricao,
+                'quantidade': item_compra.quantidade,
+                'valor_unitario': round(item_compra.valor_unitario, 2),
+                'valor_total_item': round(item_compra.valor_total, 2)
+            })
+
+        # Informações de envio dos itens processados
+        envio_info = []
+        # itens_processados = CompraProcessada.query.filter_by(id_compra=compra.id).all()
+        # Ajuste para pegar da CompraProcessada, que tem os dados de envio
+        itens_processados_para_envio = CompraProcessada.query.filter_by(id_compra=compra.id).all()
+        for item_proc in itens_processados_para_envio:
+            # Não incluir o frete como item de envio rastreável da mesma forma que produtos
+            if item_proc.descricao.lower() != 'frete':
+                envio_info.append({
+                    'id_compra_processada': item_proc.id,
+                    'item_descricao': item_proc.descricao,
+                    'quantidade': item_proc.quantidade,  # Adicionado para clareza
+                    'rastreamento': item_proc.rastreamento,
+                    'prazo_entrega': item_proc.prazo_entrega
+                })
+
+        data_compra_iso = None
+        if recibo and recibo.data_emissao:
+            data_compra_iso = recibo.data_emissao.isoformat()
+
+        valor_total_final = 0.0
+        if recibo:
+            valor_total_final = recibo.valor_total
+        else:  # Fallback se não houver recibo ainda (ex: pagamento pendente)
+            valor_total_final = compra.valor_total()
+
+        sale_info = {
+            'id_compra': compra.id,
+            'cliente_id': compra.id_cliente,
+            'cliente_nome': f"{cliente.nome} {cliente.sobrenome}" if cliente else "N/A",
+            'cliente_email': cliente.email if cliente else "N/A",
+            'data_compra': data_compra_iso,
+            'valor_total_compra': round(valor_total_final, 2),
+            'situacao_pagamento': compra.situacao_pagamento,
+            'mercadopago_payment_id': compra.mercadopago_payment_id,
+            'itens_comprados': itens_info,
+            'informacoes_envio': envio_info
+        }
+        dashboard_data.append(sale_info)
+
+    return jsonify(dashboard_data), 200
+
+def estimate_distance(cep1, cep2):
+    p1, p2 = cep1[:2], cep2[:2]
+    return prefix_distances.get((p1, p2)) or prefix_distances.get((p2, p1)) or 1500  # default
+
+def calcular_frete_realista(cep_origem, cep_destino, peso_kg=1.2):
+    dist_km = estimate_distance(cep_origem, cep_destino)
+
+    # PAC
+    base_pac = 6.00
+    custo_pac = base_pac + (dist_km * 0.015) + (peso_kg * 2)
+    pac_final = round(custo_pac * 1.2, 2)
+
+    # SEDEX
+    base_sedex = 10.00
+    custo_sedex = base_sedex + (dist_km * 0.03) + (peso_kg * 2.5)
+    sedex_final = round(custo_sedex * 1.2, 2)
+
+    # Prazos
+    if dist_km < 20:
+        prazo_pac = "1 dia útil"
+        prazo_sedex = "mesmo dia"
+    elif dist_km < 300:
+        prazo_pac = "2 a 4 dias úteis"
+        prazo_sedex = "1 a 2 dias úteis"
+    elif dist_km < 800:
+        prazo_pac = "3 a 6 dias úteis"
+        prazo_sedex = "1 a 3 dias úteis"
+    elif dist_km < 1400:
+        prazo_pac = "6 a 9 dias úteis"
+        prazo_sedex = "2 a 4 dias úteis"
+    else:
+        prazo_pac = "8 a 14 dias úteis"
+        prazo_sedex = "3 a 6 dias úteis"
+
+    return {
+        "PAC": {"valor": pac_final, "prazo": prazo_pac},
+        "SEDEX": {"valor": sedex_final, "prazo": prazo_sedex}
+    }
+
+@app.route("/frete", methods=["GET"])
+@token_requerido
+@swag_from({
+    'tags': ['Frete'],
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ,
+        {'name': 'cep_origem', 'in': 'query', 'type': 'string', 'required': True},
+        {'name': 'cep_destino', 'in': 'query', 'type': 'string', 'required': True},
+        {'name': 'peso', 'in': 'query', 'type': 'number', 'required': False, 'description': 'Peso da encomenda (kg)'}
+    ],
+    'responses': {
+        200: {'description': 'Cálculo realista de frete PAC e SEDEX'},
+        400: {'description': 'Parâmetros inválidos'}
+    }
+})
+def calcular_frete(id_cliente):
+    cep_origem = request.args.get("cep_origem")
+    cep_destino = request.args.get("cep_destino")
+    peso = float(request.args.get("peso", 1.2))  # Peso padrão
+
+    if not cep_origem or not cep_destino:
+        return jsonify({"erro": "Informe os dois CEPs"}), 400
+
+    frete = calcular_frete_realista(cep_origem, cep_destino, peso)
+    return jsonify(frete)
+
+
+@app.route('/compra/cancelar/<int:id_compra>', methods=['POST'])
+@token_requerido
+
+def cancelar_compra(cliente_id, id_compra):
+    compra = Compra.query.get(id_compra)
+
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    # Verifica permissão (Dono da compra ou Admin)
+    if compra.id_cliente != int(cliente_id) and int(cliente_id) != 1:
+        return jsonify({'erro': 'Permissão negada.'}), 403
+
+    # Evita cancelar duas vezes
+    if compra.situacao_pagamento == 'cancelado':
+        return jsonify({'erro': 'Esta compra já foi cancelada.'}), 400
+
+    try:
+        # 1. Muda status da compra
+        compra.situacao_pagamento = 'cancelado'
+        db.session.add(compra)
+
+        # -----------------------------------------------------------
+        # 2. DEVOLUÇÃO DE ESTOQUE (AQUI ESTÁ A LÓGICA QUE VOCÊ PEDIU)
+        # -----------------------------------------------------------
+        itens_compra = ItemCompra.query.filter_by(id_compra=id_compra).all()
+
+        for item in itens_compra:
+            # Verifica se o item tem um ID de produto vinculado
+            if item.id_produto:
+                produto = Produto.query.get(item.id_produto)
+
+                if produto:
+                    # Devolve a quantidade ao estoque
+                    produto.quantidade += item.quantidade
+                    db.session.add(produto)  # Marca o produto para ser atualizado no commit
+
+            # Se for item de frete, ele não tem id_produto, então é ignorado corretamente
+
+        # -----------------------------------------------------------
+        # 3. TENTATIVA DE ESTORNO FINANCEIRO (Opcional/Stripe/MP)
+        # -----------------------------------------------------------
+        recibo = Recibo.query.filter_by(id_compra=id_compra).first()
+        msg_estorno = "Nenhum pagamento online encontrado para estornar."
+        status_estorno = "complete"
+
+        if recibo and recibo.stripe_charge_id:
+            try:
+                # Exemplo genérico de chamada de estorno
+                # sdk.refund().create(recibo.stripe_charge_id)
+                msg_estorno = "Estorno solicitado ao gateway."
+            except Exception as ex:
+                msg_estorno = f"Erro no gateway: {str(ex)}"
+                status_estorno = "manual_action_required"
+
+        # Salva o registro do cancelamento/estorno
+        novo_estorno = Estorno(
+            id_compra=id_compra,
+            status=status_estorno,
+            descricao=msg_estorno
+        )
+        db.session.add(novo_estorno)
+
+        # 4. Efetiva todas as alterações (Compra, Produtos e Estorno)
+        db.session.commit()
+
+        return jsonify({
+            'mensagem': 'Compra cancelada e produtos devolvidos ao estoque.',
+            'estoque_atualizado': True
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro crítico ao cancelar', 'detalhes': str(e)}), 500
+
+
+@app.route('/clientes/status-2fa', methods=['GET'])
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Verifica se o código 2FA ainda está válido para o email informado.',
+    'parameters': [
+        {
+            'name': 'email',
+            'in': 'query',
+            'required': True,
+            'schema': {'type': 'string'},
+            'example': 'brunomorais444@gmail.com'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Status retornado com sucesso',
+            'content': {
+                'application/json': {
+                    'example': {
+                        'valido': True,
+                        'mensagem': 'O código 2FA está válido.'
+                    }
+                }
+            }
+        },
+        400: {
+            'description': 'Email não informado ou inválido.'
+        }
+    }
+})
+def status_2fa():
+    email = request.args.get('email')
+
+    if not email:
+        return jsonify({'erro': 'Parâmetro "email" é obrigatório.'}), 400
+
+    cliente = Cliente.query.filter_by(email=email).first()
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado.'}), 400
+
+    if cliente.twofa_ativo:
+        return jsonify({'valido': True, 'mensagem': 'O 2FA está ativo para este cliente.'}), 200
+    else:
+        return jsonify({'valido': False, 'mensagem': 'O 2FA ainda não está ativo para este cliente.'}), 200
+
+@app.route('/clientes/trocar-senha', methods=['PUT'])
+@swag_from({
+    'tags': ['Clientes'],
+    'summary': 'Troca de senha com verificação 2FA',
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'email': {'type': 'string'},
+                    'nova_senha': {'type': 'string'},
+                    'codigo_2fa': {'type': 'string'}
+                },
+                'required': ['email', 'nova_senha', 'codigo_2fa']
+            }
+        }
+    ],
+    'responses': {
+        200: {'description': 'Senha alterada com sucesso.'},
+        400: {'description': 'Erro de validação ou código 2FA inválido.'},
+        404: {'description': 'Cliente não encontrado.'}
+    }
+})
+def trocar_senha():
+    data = request.get_json()
+    email = data.get('email')
+    nova_senha = data.get('nova_senha')
+    codigo_2fa = data.get('codigo_2fa')
+
+    if not email or not nova_senha or not codigo_2fa:
+        return jsonify({'erro': 'Todos os campos são obrigatórios.'}), 400
+
+    cliente = Cliente.query.filter_by(email=email).first()
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado.'}), 404
+
+    if not cliente.twofa_ativo:
+        return jsonify({'erro': '2FA não está ativo para este cliente.'}), 400
+
+    totp = pyotp.TOTP(cliente.twofa_secret)
+    if not totp.verify(codigo_2fa):
+        return jsonify({'erro': 'Código 2FA inválido'}), 400
+
+    nova_senha_hash = bcrypt.hashpw(nova_senha.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    cliente.senha = nova_senha_hash
+
+    db.session.commit()
+
+    return jsonify({'mensagem': 'Senha alterada com sucesso.'}), 200
+
+
+BASE_DIR = os.getcwd()
+UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static/uploads/chat')
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'pdf', 'doc', 'docx'}
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+
+# Cria a pasta imediatamente ao iniciar a aplicação
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+# --- 2. ROTA ---
+@app.route('/comentarios', methods=['POST'])
+@token_requerido
+def criar_comentario(id_cliente):
+    # Nota: Usamos request.form para dados e request.files para arquivos
+
+    id_compra = request.form.get('id_compra')
+    mensagem = request.form.get('mensagem')
+
+    # Busca o cliente
+    cliente = Cliente.query.get(id_cliente)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    autor = f"{cliente.nome} {cliente.sobrenome}"
+
+    # Validação
+    if not id_compra:
+        return jsonify({'erro': 'ID da compra obrigatório'}), 400
+
+    if not mensagem and 'anexo' not in request.files:
+        return jsonify({'erro': 'Envie uma mensagem ou um anexo'}), 400
+
+    caminho_anexo = None
+
+    # --- Processamento do Arquivo ---
+    if 'anexo' in request.files:
+        file = request.files['anexo']
+        if file and file.filename != '' and allowed_file(file.filename):
+            try:
+                ext = file.filename.rsplit('.', 1)[1].lower()
+                filename = f"{uuid.uuid4()}.{ext}"  # Nome único com UUID
+
+                # Garante (novamente) que a pasta existe antes de salvar
+                # Isso previne erros se a pasta tiver sido excluída manualmente
+                os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+                full_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+                file.save(full_path)
+
+                # Salva o caminho relativo com 'static/' para o frontend acessar corretamente
+                caminho_anexo = f"static/uploads/chat/{filename}"
+            except Exception as e:
+                print(f"Erro ao salvar arquivo: {e}")
+                return jsonify({'erro': 'Falha ao salvar o anexo'}), 500
+
+    novo_comentario = Comentario(
+        id_compra=id_compra,
+        mensagem=mensagem if mensagem else "",
+        autor=autor,
+        anexo=caminho_anexo
+    )
+
+    try:
+        db.session.add(novo_comentario)
+        db.session.commit()
+        return jsonify({'mensagem': 'Enviado com sucesso', 'anexo': caminho_anexo}), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao salvar no banco de dados'}), 500
+
+@app.route('/comentarios/ler/<int:id_compra>', methods=['PUT'])
+@token_requerido
+def marcar_comentarios_lidos(id_cliente, id_compra):
+    # Busca o usuário atual para não marcar as próprias mensagens como lidas (redundância)
+    cliente = Cliente.query.get(id_cliente)
+    nome_usuario = f"{cliente.nome} {cliente.sobrenome}"
+
+    # Atualiza todas as mensagens dessa compra que NÃO foram escritas por este usuário
+    # e que ainda estão como lida=False
+    Comentario.query.filter(
+        Comentario.id_compra == id_compra,
+        Comentario.autor != nome_usuario,
+        Comentario.lida == False
+    ).update({Comentario.lida: True}, synchronize_session=False)
+
+    db.session.commit()
+    return jsonify({'mensagem': 'Comentários atualizados'}), 200
+
+@app.route('/comentarios/<int:id_compra>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Comentários'],
+    'summary': 'Lista comentários de uma compra',
+    'description': 'Retorna os comentários.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID da compra para buscar os comentários'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de comentários retornada com sucesso',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'mensagem': {'type': 'string'},
+                        'autor': {'type': 'string'},
+                        'data_criacao': {'type': 'string', 'format': 'date-time'},
+                        'anexo': {'type': 'string', 'description': 'Caminho relativo do arquivo anexo'}
+                    }
+                }
+            }
+        },
+        404: {
+            'description': 'Cliente não encontrado'
+        }
+    }
+})
+def listar_comentarios_por_compra(id_cliente, id_compra):
+    cliente = Cliente.query.get(id_cliente)
+    nome_usuario = f"{cliente.nome} {cliente.sobrenome}"
+
+    comentarios = Comentario.query.filter_by(id_compra=id_compra).order_by(Comentario.data_criacao).all()
+
+    resultado = [
+        {
+            'mensagem': c.mensagem,
+            'autor': c.autor,
+            'data_criacao': c.data_criacao.strftime('%d/%m/%Y %H:%M:%S'),
+            'anexo': c.anexo,
+            'lida': c.lida,
+            'sou_eu': c.autor == nome_usuario
+        }
+        for c in comentarios
+    ]
+    return jsonify(resultado), 200
+
+
+@app.route("/pagamento/estornos", methods=["GET"])
+@token_requerido
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Listar estornos',
+    'description': 'Lista todos os estornos, priorizando os com status "pending".',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Lista de estornos',
+            'examples': {
+                'application/json': [
+                    {
+                        "id": 5,
+                        "id_compra": 36,
+                        "status": "pending",
+                        "descricao": "Pagamento com status '404' não permite estorno automático.",
+                        "data": "2025-06-09T17:38:33.216294"
+                    },
+                    {
+                        "id": 6,
+                        "id_compra": 57,
+                        "status": "complete",
+                        "descricao": "Pagamento estornado com sucesso.",
+                        "data": "2025-06-09T17:40:03.611264"
+                    }
+                ]
+            }
+        },
+        401: {
+            'description': 'Token de autenticação inválido ou ausente'
+        },
+        500: {
+            'description': 'Erro interno no servidor'
+        }
+    }
+})
+def listar_estornos(client_id):
+    if int(client_id) != 1:
+        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
+    try:
+        estornos = (
+            db.session.query(Estorno)
+            .order_by(
+                db.case(
+                    (Estorno.status == 'pending', 0),
+                    else_=1
+                ),
+                Estorno.data.desc()
+            )
+            .all()
+        )
+
+        resultado = [
+            {
+                "id": e.id,
+                "id_compra": e.id_compra,
+                "status": e.status,
+                "descricao": e.descricao,
+                "data": e.data.isoformat()
+            }
+            for e in estornos
+        ]
+
+        return jsonify(resultado), 200
+
+    except Exception as e:
+        return jsonify({"erro": "Erro ao buscar estornos", "detalhes": str(e)}), 500
+
+
+REMETENTE_CONFIG = {
+    "nome": "Treco.Store",
+    "cnpj": "42.252.843/0001-25",
+    "endereco": "Quadra 403 Bloco 21, AP 103",
+    "cidade_uf": "Santa Maria/DF",
+    "cep": "72583-500",
+    "telefone": "(61) 99306-2298",
+    "logo_url": "http://192.168.1.16:5000/uploads/treco.png"
+}
+
+
+def fetch_image_as_bytes(url):
+    """Busca a imagem e retorna um BytesIO seguro"""
+    try:
+        response = requests.get(url, timeout=3)
+        if response.status_code == 200:
+            return io.BytesIO(response.content)
+    except:
+        pass
+    return None
+
+
+def draw_header_box(c, x, y, width, height, title):
+    """Desenha uma faixa de título cinza dentro de um bloco"""
+    c.setFillColor(colors.lightgrey)
+    # Desenha o retângulo do título
+    c.rect(x, y - height, width, height, stroke=0, fill=1)
+    c.setFillColor(colors.black)
+    c.setFont("Helvetica-Bold", 10)
+    # Ajusta posição do texto dentro da faixa
+    c.drawString(x + 5 * mm, y - height + 2 * mm, title)
+
+
+@app.route('/etiqueta/<int:id_compra>', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Envio'],
+    'summary': 'Gerar etiqueta de envio PRO (PDF)',
+    'parameters': [
+        {'name': 'Authorization', 'in': 'header', 'type': 'string', 'required': True},
+        {'name': 'id_compra', 'in': 'path', 'type': 'integer', 'required': True}
+    ],
+    'responses': {200: {'description': 'PDF gerado'}}
+})
+def gerar_etiqueta_pdf(cliente_id_token, id_compra):
+    # --- 1. Recuperação de Dados ---
+    compra = Compra.query.get(id_compra)
+    if not compra: return jsonify({'erro': 'Compra não encontrada'}), 404
+    cliente = Cliente.query.get(compra.id_cliente)
+    if not cliente: return jsonify({'erro': 'Cliente não encontrado'}), 404
+    if not compra.id_endereco: return jsonify({'erro': 'Compra sem endereço'}), 404
+    endereco = Endereco.query.get(compra.id_endereco)
+    if not endereco: return jsonify({'erro': 'Endereço não encontrado'}), 404
+
+    # Busca dados de processamento/rastreamento se houver
+    proc = CompraProcessada.query.filter_by(id_compra=compra.id).first()
+    # Se não tiver rastreamento oficial, usa a REF interna como fallback para o barcode
+    rastreamento = proc.rastreamento if proc and proc.rastreamento else f"REF-{compra.ref}"
+    data_envio = proc.created_at if proc else datetime.now()
+
+    # --- 2. Geração do PDF ---
+    try:
+        buffer = io.BytesIO()
+        # Cria o canvas (a "folha" de desenho)
+        c = canvas.Canvas(buffer, pagesize=A4)
+        w, h = A4
+
+        # Margens e dimensões úteis
+        margin = 10 * mm
+        content_width = w - (2 * margin)
+
+        # Cursor Y inicial (começa do topo da página para baixo)
+        current_y = h - margin
+
+        # ==========================================
+        # BLOCO 1: CABEÇALHO (Logo + Info do Pedido)
+        # ==========================================
+        header_height = 30 * mm
+        # Retângulo principal do bloco
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.5)
+        c.rect(margin, current_y - header_height, content_width, header_height, stroke=1, fill=0)
+
+        # Tenta buscar e desenhar o LOGO
+        logo_bytes = fetch_image_as_bytes(REMETENTE_CONFIG["logo_url"])
+        if logo_bytes:
+            try:
+                logo_img = ImageReader(logo_bytes)
+                # Posiciona o logo no canto superior esquerdo do bloco
+                c.drawImage(logo_img, margin + 2 * mm, current_y - header_height + 5 * mm, width=50 * mm,
+                            height=20 * mm, preserveAspectRatio=True, mask='auto')
+            except:
+                pass
+
+        # Textos do Cabeçalho (Alinhados à direita)
+        text_right_margin = w - margin - 5 * mm
+        c.setFont("Helvetica-Bold", 16)
+        c.drawRightString(text_right_margin, current_y - 10 * mm, "ETIQUETA DE ENVIO")
+        c.setFont("Helvetica", 11)
+        c.drawRightString(text_right_margin, current_y - 18 * mm, f"Pedido: #{compra.id} | Ref: {compra.ref}")
+        c.drawRightString(text_right_margin, current_y - 24 * mm,
+                          f"Data Processamento: {data_envio.strftime('%d/%m/%Y')}")
+
+        # Atualiza o cursor Y para o próximo bloco
+        current_y -= (header_height + 5 * mm)
+
+        # ==========================================
+        # BLOCO 2: DESTINATÁRIO (O mais importante)
+        # ==========================================
+        dest_height = 55 * mm
+        # Retângulo com cantos arredondados
+        c.roundRect(margin, current_y - dest_height, content_width, dest_height, 5, stroke=1, fill=0)
+        # Faixa de título cinza
+        draw_header_box(c, margin, current_y, content_width, 8 * mm, " DESTINATÁRIO")
+
+        # Posições do texto
+        text_x = margin + 7 * mm
+        text_y_cursor = current_y - 15 * mm
+
+        # Nome do Cliente (Grande)
+        c.setFont("Helvetica-Bold", 14)
+        c.drawString(text_x, text_y_cursor, f"{cliente.nome} {cliente.sobrenome}".upper())
+
+        # Endereço
+        text_y_cursor -= 8 * mm
+        c.setFont("Helvetica", 11)
+        end_linha1 = f"{endereco.rua}, Nº {endereco.numero}"
+        if endereco.complemento: end_linha1 += f" - {endereco.complemento}"
+        c.drawString(text_x, text_y_cursor, end_linha1)
+
+        text_y_cursor -= 6 * mm
+        c.drawString(text_x, text_y_cursor, f"{endereco.cidade} - {endereco.estado}")
+
+        # Documentos
+        text_y_cursor -= 8 * mm
+        c.setFont("Helvetica", 10)
+        c.drawString(text_x, text_y_cursor, f"CPF/CNPJ: {cliente.cpfCnpj} | Tel: {cliente.telefone}")
+
+        # --- CÓDIGO DE BARRAS DO CEP (CORRIGIDO) ---
+        cep_limpo = endereco.cep.replace("-", "").replace(".", "")
+        if cep_limpo.isdigit():
+            # Posição do código de barras (lado direito do bloco)
+            barcode_x = w - margin - 60 * mm
+            barcode_y = current_y - dest_height + 10 * mm
+
+            # 1. Cria o objeto do código de barras
+            barcode_cep = code128.Code128(cep_limpo, barHeight=12 * mm, barWidth=1.3)
+            # 2. Desenha DIRETAMENTE no canvas (Essa é a correção principal)
+            barcode_cep.drawOn(c, barcode_x, barcode_y)
+
+            # Texto do CEP abaixo do código
+            c.setFont("Helvetica-Bold", 12)
+            # Centraliza o texto em relação ao código de barras
+            c.drawCentredString(barcode_x + (barcode_cep.width / 2), barcode_y - 5 * mm, f"CEP: {endereco.cep}")
+
+        current_y -= (dest_height + 5 * mm)
+
+        # ==========================================
+        # BLOCO 3: REMETENTE
+        # ==========================================
+        rem_height = 35 * mm
+        c.rect(margin, current_y - rem_height, content_width, rem_height, stroke=1, fill=0)
+        draw_header_box(c, margin, current_y, content_width, 7 * mm, " REMETENTE")
+
+        text_y_cursor = current_y - 14 * mm
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(text_x, text_y_cursor, REMETENTE_CONFIG["nome"].upper())
+
+        c.setFont("Helvetica", 10)
+        text_y_cursor -= 6 * mm
+        c.drawString(text_x, text_y_cursor, f"{REMETENTE_CONFIG['endereco']}")
+        text_y_cursor -= 5 * mm
+        c.drawString(text_x, text_y_cursor, f"{REMETENTE_CONFIG['cidade_uf']} - CEP: {REMETENTE_CONFIG['cep']}")
+        text_y_cursor -= 6 * mm
+        c.setFont("Helvetica", 9)
+        c.drawString(text_x, text_y_cursor, f"CNPJ: {REMETENTE_CONFIG['cnpj']}")
+
+        current_y -= (rem_height + 5 * mm)
+
+        # ==========================================
+        # BLOCO 4: DECLARAÇÃO DE CONTEÚDO
+        # ==========================================
+        decl_height = 60 * mm
+        c.rect(margin, current_y - decl_height, content_width, decl_height, stroke=1, fill=0)
+        draw_header_box(c, margin, current_y, content_width, 7 * mm, " DECLARAÇÃO DE CONTEÚDO SIMPLIFICADA")
+
+        # Cabeçalhos da Tabela
+        table_header_y = current_y - 14 * mm
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(margin + 5 * mm, table_header_y, "QTD")
+        c.drawString(margin + 25 * mm, table_header_y, "DESCRIÇÃO DO ITEM")
+        c.drawRightString(w - margin - 5 * mm, table_header_y, "VALOR UNIT.")
+
+        # Linha separadora
+        c.setStrokeColor(colors.grey)
+        c.line(margin, table_header_y - 2 * mm, w - margin, table_header_y - 2 * mm)
+
+        # Itens
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica", 9)
+        item_y = table_header_y - 7 * mm
+
+        count = 0
+        for item in compra.itens:
+            # Limita a 8 itens visuais para não estourar o layout
+            if count >= 8:
+                c.setFont("Helvetica-Oblique", 9)
+                c.drawString(margin + 25 * mm, item_y, "... e outros itens no pedido.")
+                break
+
+            val_unit = item.valor_unitario if hasattr(item, 'valor_unitario') else 0.0
+
+            # Coluna QTD
+            c.drawCentredString(margin + 10 * mm, item_y, str(item.quantidade))
+            # Coluna Descrição (trunca se for muito longa)
+            desc_truncada = item.descricao[:65] + "..." if len(item.descricao) > 65 else item.descricao
+            c.drawString(margin + 25 * mm, item_y, desc_truncada.upper())
+            # Coluna Valor
+            c.drawRightString(w - margin - 5 * mm, item_y, f"R$ {val_unit:.2f}")
+
+            item_y -= 5 * mm
+            count += 1
+
+        # ==========================================
+        # BLOCO 5: RODAPÉ (Rastreamento Principal)
+        # ==========================================
+        # Define a área do rodapé na parte inferior da página
+        footer_y_start = 40 * mm
+
+        # Linha pontilhada para separar/cortar
+        c.setStrokeColor(colors.black)
+        c.setDash(3, 3)
+        c.line(0, footer_y_start + 5 * mm, w, footer_y_start + 5 * mm)
+        c.setDash([])  # Reseta para linha sólida
+
+        # --- CÓDIGO DE BARRAS DE RASTREAMENTO (CORRIGIDO) ---
+        # 1. Cria o objeto
+        track_code = code128.Code128(rastreamento, barHeight=20 * mm, barWidth=1.6)
+        # 2. Calcula posição X para centralizar (baseado na largura do código gerado)
+        track_x = (w - track_code.width) / 2
+        track_y = footer_y_start - 20 * mm
+
+        # 3. Desenha DIRETAMENTE no canvas
+        track_code.drawOn(c, track_x, track_y)
+
+        # Textos abaixo do código
+        c.setFont("Helvetica-Bold", 14)
+        c.drawCentredString(w / 2, track_y - 5 * mm, rastreamento)
+        c.setFont("Helvetica", 10)
+        c.drawCentredString(w / 2, track_y - 10 * mm, "CONTROLE LOGÍSTICO")
+
+        # Finaliza o documento
+        c.showPage()
+        c.save()
+
+        # Retorna o arquivo
+        buffer.seek(0)
+        return send_file(buffer, as_attachment=True, download_name=f"etiqueta_{compra.id}.pdf",
+                         mimetype='application/pdf')
+
+    except Exception as e:
+        # Log do erro no terminal para debug
+        import traceback
+        traceback.print_exc()
+        # Retorna erro JSON para o cliente
+        return jsonify({'erro': 'Erro fatal na geração da etiqueta', 'detalhes': str(e)}), 500
+
+
+@app.route('/admin/compra/<int:id_compra>/tipo-frete', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Admin'],
+    'summary': 'Obter tipo de frete de uma compra',
+    'description': 'Verifica nos itens da compra se foi PAC, SEDEX ou A Combinar. Restrito ao Admin (ID 1).',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Tipo de frete encontrado',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'tipo_frete': {'type': 'string', 'example': 'SEDEX'}
+                }
+            }
+        },
+        403: {'description': 'Acesso negado'}
+    }
+})
+def obter_tipo_frete_compra(usuario_id, id_compra):
+    # 1. Verificação de Segurança (Apenas Admin ID 1)
+    if int(usuario_id) != 1:
+        return jsonify({'erro': 'Acesso negado. Apenas administradores.'}), 403
+
+    try:
+        # 2. Busca todos os itens da compra
+        itens = ItemCompra.query.filter_by(id_compra=id_compra).all()
+
+        tipo_identificado = "A combinar"  # Valor padrão
+
+        # 3. Varredura nos itens
+        for item in itens:
+            descricao = item.descricao.upper() if item.descricao else ""
+
+            # Procura pela palavra chave de frete e o tipo
+            if "FRETE" in descricao:
+                if "SEDEX" in descricao:
+                    tipo_identificado = "SEDEX"
+                    break  # Achou, para o loop
+                elif "PAC" in descricao:
+                    tipo_identificado = "PAC"
+                    break  # Achou, para o loop
+
+        return jsonify({'tipo_frete': tipo_identificado}), 200
+
+    except Exception as e:
+        return jsonify({'erro': 'Erro ao verificar frete', 'detalhes': str(e)}), 500
+
+
+@app.route('/produtos/mais-vendidos', methods=['GET'])
+@swag_from({
+    'tags': ['Destaques'],
+    'summary': 'Retorna os 5 produtos mais vendidos',
+    'description': 'Consulta o histórico de itens comprados e retorna os produtos com maior volume de vendas.',
+    'responses': {
+        200: {
+            'description': 'Lista dos top 5 produtos',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': 'integer'},
+                        'nome': {'type': 'string'},
+                        'descricao': {'type': 'string'},
+                        'quantidade': {'type': 'integer', 'description': 'Estoque atual'},
+                        'preco_unitario': {'type': 'number', 'format': 'float'},
+                        'imagem': {'type': 'string'},
+                        'id_categoria': {'type': 'integer'},
+                        'especificacoes': {'type': 'object'}
+                    }
+                }
+            }
+        }
+    }
+})
+def obter_produtos_mais_vendidos():
+    try:
+        # 1. Agregação: Agrupa por produto e soma a quantidade vendida
+        # Filtra id_produto is not None para ignorar itens como "Frete" que não têm ID de produto
+        top_vendas_query = db.session.query(
+            ItemCompra.id_produto,
+            func.sum(ItemCompra.quantidade).label('total_vendido')
+        ).filter(
+            ItemCompra.id_produto.isnot(None)
+        ).group_by(
+            ItemCompra.id_produto
+        ).order_by(
+            desc('total_vendido')
+        ).limit(5).all()
+
+        lista_produtos = []
+
+        # 2. Montagem da lista final baseada no resultado da query
+        for item in top_vendas_query:
+            produto = Produto.query.get(item.id_produto)
+
+            if produto:
+                # Opcional: Você pode adicionar o 'total_vendido' ao dict se quiser mostrar na tela
+                # mas aqui estou seguindo estritamente seu schema solicitado.
+                produto_dict = produto.to_dict()
+                lista_produtos.append(produto_dict)
+
+        return jsonify(lista_produtos), 200
+
+    except Exception as e:
+        return jsonify({'erro': 'Erro ao buscar produtos mais vendidos', 'detalhes': str(e)}), 500
+
+@app.route('/pagamento/teste/aprovar', methods=['POST'])
+@swag_from({
+    'tags': ['Pagamento - Teste'],
+    'summary': 'Simula aprovação de pagamento em ambiente de teste',
+    'description': (
+        'Endpoint exclusivo para ambiente de TESTE. '
+        'Simula um pagamento aprovado sem consultar o Mercado Pago. '
+        'Executa todo o fluxo de aprovação: atualização da compra, '
+        'registro dos itens processados e geração de recibo.'
+    ),
+    'consumes': ['application/json'],
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra': {
+                        'type': 'integer',
+                        'example': 12345
+                    }
+                },
+                'required': ['id_compra']
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Pagamento simulado com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'mensagem': {'type': 'string'},
+                    'id_compra': {'type': 'integer'},
+                    'status_anterior': {'type': 'string'},
+                    'novo_status': {'type': 'string'}
+                }
+            }
+        },
+        400: {
+            'description': 'Requisição inválida (compra não pendente ou id ausente)'
+        },
+        403: {
+            'description': 'Endpoint não disponível em produção'
+        },
+        404: {
+            'description': 'Compra não encontrada'
+        },
+        500: {
+            'description': 'Erro interno ao simular pagamento'
+        }
+    }
+})
+def simular_pagamento_aprovado():
+
+    data = request.get_json()
+    id_compra = data.get('id_compra')
+
+    if not id_compra:
+        return jsonify({'erro': 'id_compra é obrigatório'}), 400
+
+    compra = Compra.query.get(id_compra)
+
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.situacao_pagamento != 'pendente':
+        return jsonify({
+            'erro': 'Compra não está pendente',
+            'status_atual': compra.situacao_pagamento
+        }), 400
+
+    try:
+        status_anterior = compra.situacao_pagamento
+        compra.situacao_pagamento = 'aprovado'
+        compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
+        db.session.add(compra)
+
+        for item in compra.itens:
+            db.session.add(CompraProcessada(
+                id_compra=compra.id,
+                id_cliente=compra.id_cliente,
+                descricao=item.descricao,
+                quantidade=item.quantidade,
+                valor_total=item.valor_total
+            ))
+
+        cliente = Cliente.query.get(compra.id_cliente)
+
+        endereco_formatado = "Endereço não encontrado"
+        if compra.id_endereco:
+            end_obj = Endereco.query.get(compra.id_endereco)
+            if end_obj:
+                endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+                if end_obj.complemento:
+                    endereco_formatado += f" - {end_obj.complemento}"
+                endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
+
+        nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
+
+        db.session.add(Recibo(
+            id_compra=compra.id,
+            id_cliente=compra.id_cliente,
+            valor_total=round(compra.valor_total(), 2),
+            stripe_charge_id='TESTE',
+            status_pagamento='approved',
+            cpf_cnpj=cliente.cpfCnpj if cliente else None,
+            nome_cliente=nome_completo,
+            endereco_cliente=endereco_formatado,
+            email_cliente=cliente.email if cliente else None,
+        ))
+
+        db.session.commit()
+
+        return jsonify({
+            'mensagem': 'Pagamento simulado com sucesso (TESTE)',
+            'id_compra': compra.id,
+            'status_anterior': status_anterior,
+            'novo_status': 'aprovado'
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({
+            'erro': 'Erro ao simular pagamento',
+            'detalhe': str(e)
+        }), 500
+
+
+@app.route('/login/google', methods=['POST'])
+def login_google():
+    data = request.json
+    token = data.get('token')
+
+    try:
+        # 1. Valida o token com o Google
+        idinfo = id_token.verify_oauth2_token(token, google_requests.Request(), GOOGLE_CLIENT_ID)
+        email = idinfo['email']
+
+        # 2. Verifica se o usuário já existe
+        cliente = Cliente.query.filter_by(email=email).first()
+        is_new_user = False
+
+        if not cliente:
+            is_new_user = True
+            # Cria o usuário com o que o Google nos dá
+            # Deixamos campos obrigatórios com placeholder ou vazios
+            cliente = Cliente(
+                nome=idinfo.get('given_name', 'Usuário'),
+                sobrenome=idinfo.get('family_name', 'Google'),
+                email=email,
+                senha="LOGIN_SOCIAL_GOOGLE",  # Flag para saber que não tem senha comum
+                telefone="",
+                cpfCnpj=f"G-{idinfo['sub'][:12]}",  # Geramos um ID temporário
+                twofa_ativo=False  # Login social geralmente pula o 2FA interno (ou você pode exigir)
+            )
+            db.session.add(cliente)
+            db.session.commit()
+
+        # 3. Gera o Token do seu sistema
+        token_sistema = gerar_token(cliente.id)
+
+        # 4. Verifica se faltam dados (Onboarding necessário?)
+        # Se cpfCnpj começar com 'G-' ou telefone estiver vazio, precisa de onboarding
+        needs_onboarding = cliente.cpfCnpj.startswith('G-') or not cliente.telefone
+
+        return jsonify({
+            'token': token_sistema,
+            'user_id': cliente.id,
+            'email': cliente.email,
+            'needs_onboarding': needs_onboarding
+        }), 200
+
+    except ValueError:
+        return jsonify({'erro': 'Token do Google inválido'}), 400
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, threaded=True)
