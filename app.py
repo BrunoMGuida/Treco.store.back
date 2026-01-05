@@ -500,6 +500,189 @@ def cache_delete(key):
         del twofa_cache[key]
 
 
+def is_admin(user_id):
+    return int(user_id) == 1
+
+
+@app.route('/admin/clientes', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Lista todos os clientes com nome e sobrenome (Apenas Admin)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin (ID 1)'
+        }
+    ],
+    'responses': {
+        200: {'description': 'Lista retornada com sucesso'},
+        403: {'description': 'Acesso negado'}
+    }
+})
+def listar_todos_clientes(cliente_id_logado):
+    if not is_admin(cliente_id_logado):
+        return jsonify({'erro': 'Acesso negado.'}), 403
+
+    clientes = Cliente.query.all()
+
+    lista = []
+    for c in clientes:
+        lista.append({
+            'id': c.id,
+            'nome': c.nome,
+            'sobrenome': c.sobrenome,  # <--- ADICIONADO AQUI
+            'email': c.email,
+            'cpfCnpj': c.cpfCnpj,
+            'telefone': c.telefone,
+            'ativo': c.twofa_ativo
+        })
+
+    return jsonify(lista), 200
+
+
+@app.route('/admin/clientes/<int:id_alvo>', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Altera dados de qualquer cliente (Apenas Admin)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin'
+        },
+        {
+            'name': 'id_alvo',
+            'in': 'path',
+            'required': True,
+            'type': 'integer',
+            'description': 'ID do cliente que será alterado'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'nome': {'type': 'string'},
+                    'sobrenome': {'type': 'string'},  # <--- ADICIONADO NO SWAGGER
+                    'email': {'type': 'string'},
+                    'cpfCnpj': {'type': 'string'},
+                    'resetar_2fa': {'type': 'boolean'}
+                }
+            }
+        }
+    ]
+})
+def admin_atualizar_cliente(cliente_id_logado, id_alvo):
+    if not is_admin(cliente_id_logado):
+        return jsonify({'erro': 'Acesso negado.'}), 403
+
+    cliente = Cliente.query.get(id_alvo)
+    if not cliente:
+        return jsonify({'erro': 'Cliente alvo não encontrado.'}), 404
+
+    dados = request.get_json()
+
+    # Admin pode forçar a troca de qualquer dado
+    if 'nome' in dados: cliente.nome = dados['nome']
+    if 'sobrenome' in dados: cliente.sobrenome = dados['sobrenome']  # <--- LÓGICA DE ATUALIZAÇÃO
+    if 'email' in dados: cliente.email = dados['email']
+    if 'cpfCnpj' in dados: cliente.cpfCnpj = dados['cpfCnpj']
+
+    # Opção para Admin resetar o 2FA (caso cliente perca o celular)
+    if 'resetar_2fa' in dados and dados['resetar_2fa'] is True:
+        cliente.twofa_ativo = False
+        cliente.twofa_secret = None
+
+    try:
+        db.session.commit()
+        return jsonify({
+            'mensagem': f'Dados atualizados.',
+            'cliente': {
+                'id': cliente.id,
+                'nome_completo': f"{cliente.nome} {cliente.sobrenome}"
+            }
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao atualizar.'}), 500
+
+
+@app.route('/admin/clientes/<int:id_cliente>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Exclui qualquer cliente do banco (Apenas Admin)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin'
+        },
+        {
+            'name': 'id_cliente',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente que será excluído'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Cliente excluído com sucesso'
+        },
+        400: {
+            'description': 'Tentativa inválida (ex: excluir o próprio admin)'
+        },
+        403: {
+            'description': 'Acesso negado'
+        },
+        404: {
+            'description': 'Cliente não encontrado'
+        }
+    }
+})
+def admin_deletar_cliente(cliente_id_logado, id_cliente):
+
+    if not is_admin(cliente_id_logado):
+        return jsonify({'erro': 'Acesso negado. Apenas administradores.'}), 403
+
+    if int(id_cliente) == 1:
+        return jsonify({'erro': 'O Super Admin (ID 1) não pode ser excluído.'}), 400
+
+    cliente = Cliente.query.get(id_cliente)
+    endereco = Endereco.query.filter_by(cliente_id=id_cliente).all()
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado.'}), 404
+
+    try:
+        db.session.delete(cliente)
+
+        for end in endereco:
+            db.session.delete(end)
+
+        db.session.commit()
+        return jsonify({'mensagem': 'Cliente excluído com sucesso.'}), 200
+
+    except Exception as e:
+        db.session.rollback()
+
+        return jsonify({
+            'erro': 'Não foi possível excluir o cliente.',
+            'detalhes': 'Verifique se existem compras ou endereços vinculados que impedem a exclusão.',
+            'log': str(e)
+        }), 500
+
 # --- Rota de Cadastro ---
 @app.route('/clientes', methods=['POST'])
 @swag_from({
@@ -1660,18 +1843,23 @@ def consultar_status_pagamento(cliente_id, id_compra):
     })
 
 
-@app.route('/envio/status', methods=['PUT'])
+@app.route('/admin/compra/<int:id_compra>/rastreio', methods=['PUT'])
 @token_requerido
 @swag_from({
-    'tags': ['Envio'],
-    'summary': 'Atualiza o código de rastreamento e o prazo de entrega de um item da compra processada',
+    'tags': ['Envio (Admin)'],
+    'summary': 'Atualiza o rastreio em todos os itens processados da compra',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
-            'type': 'string',
             'required': True,
-            'description': 'Token JWT no formato: Bearer <token>'
+            'type': 'string'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'required': True,
+            'type': 'integer'
         },
         {
             'name': 'body',
@@ -1680,79 +1868,55 @@ def consultar_status_pagamento(cliente_id, id_compra):
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'id_compra_processada': {
-                        'type': 'integer',
-                        'example': 10,
-                        'description': 'ID do item processado da compra'
-                    },
-                    'rastreamento': {
-                        'type': 'string',
-                        'example': 'TRACK987654321',
-                        'description': 'Código de rastreamento do envio'
-                    },
-                    'prazo_entrega': {
-                        'type': 'string',
-                        'format': 'date',
-                        'example': '2025-06-10',
-                        'description': 'Prazo estimado de entrega no formato YYYY-MM-DD'
-                    }
-                },
-                'required': ['id_compra_processada', 'rastreamento', 'prazo_entrega']
+                    'codigo_rastreio': {'type': 'string', 'example': 'NM123456789BR'},
+                    'prazo_entrega': {'type': 'string', 'example': '2025-12-31'}
+                }
             }
         }
     ],
     'responses': {
-        200: {
-            'description': 'Informações de envio atualizadas com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'mensagem': {'type': 'string'}
-                }
-            }
-        },
-        404: {
-            'description': 'Registro não encontrado',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'erro': {'type': 'string'}
-                }
-            }
-        },
-        400: {
-            'description': 'Campos obrigatórios ausentes ou inválidos',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'erro': {'type': 'string'}
-                }
-            }
-        }
+        200: {'description': 'Rastreio atualizado'},
+        404: {'description': 'Itens da compra não encontrados'}
     }
 })
-def atualizar_status_envio(client_id):
-    if int(client_id) != 1:
-        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
-    dados = request.get_json()
-    id_proc = dados.get('id_compra_processada')
-    rastreamento = dados.get('rastreamento')
-    prazo_entrega = dados.get('prazo_entrega')
+def atualizar_rastreio_compra(cliente_id_logado, id_compra):
+    # 1. Validação de Admin
+    if int(cliente_id_logado) != 1:
+        return jsonify({'erro': 'Acesso negado. Apenas gerência.'}), 403
 
-    if not all([id_proc, rastreamento, prazo_entrega]):
+    data = request.get_json()
+    novo_rastreio = data.get('codigo_rastreio')
+    novo_prazo = data.get('prazo_entrega')  # Opcional, mas útil já que tem no banco
+
+    if not novo_rastreio:
+        return jsonify({'erro': 'O código de rastreio é obrigatório.'}), 400
+
+    # 2. Busca todos os itens processados vinculados a esse ID de compra
+    itens = CompraProcessada.query.filter_by(id_compra=id_compra).all()
+
+    if not itens:
+        return jsonify({'erro': 'Nenhum item processado encontrado para esta compra.'}), 404
+
+    try:
+        # 3. Atualiza o rastreamento em TODOS os itens dessa compra
+        for item in itens:
+            item.rastreamento = novo_rastreio
+            if novo_prazo:
+                item.prazo_entrega = novo_prazo
+
+        # 4. Salva no banco
+        db.session.commit()
+
         return jsonify({
-            'erro': 'Os campos id_compra_processada, rastreamento e prazo_entrega são obrigatórios.'
-        }), 400
+            'mensagem': 'Rastreio atualizado com sucesso em todos os itens.',
+            'id_compra': id_compra,
+            'codigo_rastreio': novo_rastreio,
+            'itens_atualizados': len(itens)
+        }), 200
 
-    registro = CompraProcessada.query.filter_by(id=id_proc).first()
-    if not registro:
-        return jsonify({'erro': 'Registro não encontrado para o ID fornecido.'}), 404
-
-    registro.rastreamento = rastreamento
-    registro.prazo_entrega = prazo_entrega
-    db.session.commit()
-
-    return jsonify({'mensagem': 'Código de rastreamento e prazo de entrega atualizados com sucesso.'})
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': f'Erro ao salvar: {str(e)}'}), 500
 
 
 
@@ -3286,10 +3450,7 @@ Ideal para uma tela de gerenciamento de vendas.
         }
     }
 })
-def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_id vem do token_requerido
-    # O authenticated_cliente_id pode ser usado para verificar permissões de admin,
-    # mas para este exemplo, vamos assumir que quem tem token válido pode ver o dashboard.
-    # Em um sistema real, você verificaria se authenticated_cliente_id tem um papel de 'admin'.
+def admin_dashboard_vendas(authenticated_cliente_id):
 
     todas_as_compras = Compra.query.order_by(Compra.id.desc()).all()
     dashboard_data = []
@@ -3307,18 +3468,15 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
                 'valor_total_item': round(item_compra.valor_total, 2)
             })
 
-        # Informações de envio dos itens processados
         envio_info = []
-        # itens_processados = CompraProcessada.query.filter_by(id_compra=compra.id).all()
-        # Ajuste para pegar da CompraProcessada, que tem os dados de envio
         itens_processados_para_envio = CompraProcessada.query.filter_by(id_compra=compra.id).all()
         for item_proc in itens_processados_para_envio:
-            # Não incluir o frete como item de envio rastreável da mesma forma que produtos
+
             if item_proc.descricao.lower() != 'frete':
                 envio_info.append({
                     'id_compra_processada': item_proc.id,
                     'item_descricao': item_proc.descricao,
-                    'quantidade': item_proc.quantidade,  # Adicionado para clareza
+                    'quantidade': item_proc.quantidade,
                     'rastreamento': item_proc.rastreamento,
                     'prazo_entrega': item_proc.prazo_entrega
                 })
@@ -3330,7 +3488,7 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
         valor_total_final = 0.0
         if recibo:
             valor_total_final = recibo.valor_total
-        else:  # Fallback se não houver recibo ainda (ex: pagamento pendente)
+        else:
             valor_total_final = compra.valor_total()
 
         sale_info = {
@@ -3348,6 +3506,188 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
         dashboard_data.append(sale_info)
 
     return jsonify(dashboard_data), 200
+
+
+@app.route('/admin/dashboard/vendas/pendentes', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Admin Dashboard'],
+    'summary': 'Retorna dados consolidados de vendas pendentes para gerenciamento',
+    'description': '''
+Fornece uma visão geral de todas as vendas, incluindo informações do cliente,
+detalhes da compra, status de pagamento, itens comprados e informações de envio.
+Ideal para uma tela de gerenciamento de vendas.
+    ''',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Dados de vendas retornados com sucesso.',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id_compra': {'type': 'integer'},
+                        'cliente_id': {'type': 'integer'},
+                        'cliente_nome': {'type': 'string'},
+                        'cliente_email': {'type': 'string'},
+                        'data_compra': {'type': 'string', 'format': 'date-time',
+                                        'description': 'Data da emissão do recibo, se disponível'},
+                        'valor_total_compra': {'type': 'number', 'format': 'float'},
+                        'situacao_pagamento': {'type': 'string', 'example': 'aprovado'},
+                        'mercadopago_payment_id': {'type': 'string', 'nullable': True},
+                        'itens_comprados': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'descricao': {'type': 'string'},
+                                    'quantidade': {'type': 'integer'},
+                                    'valor_unitario': {'type': 'number', 'format': 'float'},
+                                    'valor_total_item': {'type': 'number', 'format': 'float'}
+                                }
+                            }
+                        },
+                        'informacoes_envio': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'item_descricao': {'type': 'string', 'description': 'Descrição do item processado'},
+                                    'quantidade': {'type': 'integer'},
+                                    'rastreamento': {'type': 'string', 'nullable': True},
+                                    'prazo_entrega': {'type': 'string', 'format': 'date', 'nullable': True}
+                                }
+                            },
+                            'description': 'Informações de envio dos itens processados da compra'
+                        }
+                    }
+                }
+            },
+            'examples': {
+                'application/json': [
+                    {
+                        "id_compra": 1,
+                        "cliente_id": 1,
+                        "cliente_nome": "Bruno Morais Guida",
+                        "cliente_email": "brunomorais444@gmail.com",
+                        "data_compra": "2025-06-03T14:30:00Z",
+                        "valor_total_compra": 150.75,
+                        "situacao_pagamento": "aprovado",
+                        "mercadopago_payment_id": "mp_123456789",
+                        "itens_comprados": [
+                            {
+                                "descricao": "Produto A",
+                                "quantidade": 2,
+                                "valor_unitario": 50.00,
+                                "valor_total_item": 100.00
+                            },
+                            {
+                                "descricao": "Produto B",
+                                "quantidade": 1,
+                                "valor_unitario": 38.25,
+                                "valor_total_item": 38.25
+                            },
+                            {
+                                "descricao": "Frete",
+                                "quantidade": 1,
+                                "valor_unitario": 12.50,
+                                "valor_total_item": 12.50
+                            }
+                        ],
+                        "informacoes_envio": [
+                            {
+                                "item_descricao": "Produto A",
+                                "quantidade": 2,
+                                "rastreamento": "BR123XYZ",
+                                "prazo_entrega": "2025-06-15"
+                            },
+                            {
+                                "item_descricao": "Produto B",
+                                "quantidade": 1,
+                                "rastreamento": "BR456ABC",
+                                "prazo_entrega": "2025-06-18"
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        401: {
+            'description': 'Não autorizado - Token inválido ou ausente'
+        }
+    }
+})
+def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
+
+    resultados = (
+        db.session.query(Compra, CompraProcessada)
+        .join(CompraProcessada, Compra.id == CompraProcessada.id_compra)
+        .filter(CompraProcessada.rastreamento.is_(None))
+        .order_by(CompraProcessada.created_at.desc())
+        .all()
+    )
+
+    dashboard_data = []
+    compras_processadas_map = {}
+
+    # Agrupa itens processados por compra
+    for compra, item_proc in resultados:
+        compras_processadas_map.setdefault(compra.id, {
+            'compra': compra,
+            'itens_processados': []
+        })['itens_processados'].append(item_proc)
+
+    for data in compras_processadas_map.values():
+        compra = data['compra']
+        itens_processados = data['itens_processados']
+
+        cliente = Cliente.query.get(compra.id_cliente)
+        recibo = Recibo.query.filter_by(id_compra=compra.id).first()
+
+        # Itens comprados
+        itens_info = [{
+            'descricao': item.descricao,
+            'quantidade': item.quantidade,
+            'valor_unitario': round(item.valor_unitario, 2),
+            'valor_total_item': round(item.valor_total, 2)
+        } for item in compra.itens]
+
+        # Informações de envio (exceto frete)
+        envio_info = [{
+            'id_compra_processada': item.id,
+            'item_descricao': item.descricao,
+            'quantidade': item.quantidade,
+            'rastreamento': item.rastreamento,
+            'prazo_entrega': item.prazo_entrega
+        } for item in itens_processados if item.descricao.lower() != 'frete']
+
+        data_compra_iso = recibo.data_emissao.isoformat() if recibo and recibo.data_emissao else None
+        valor_total_final = recibo.valor_total if recibo else compra.valor_total()
+
+        dashboard_data.append({
+            'id_compra': compra.id,
+            'cliente_id': compra.id_cliente,
+            'cliente_nome': f"{cliente.nome} {cliente.sobrenome}" if cliente else "N/A",
+            'cliente_email': cliente.email if cliente else "N/A",
+            'data_compra': data_compra_iso,
+            'valor_total_compra': round(valor_total_final, 2),
+            'situacao_pagamento': compra.situacao_pagamento,
+            'mercadopago_payment_id': compra.mercadopago_payment_id,
+            'itens_comprados': itens_info,
+            'informacoes_envio': envio_info
+        })
+
+    return jsonify(dashboard_data), 200
+
 
 def estimate_distance(cep1, cep2):
     p1, p2 = cep1[:2], cep2[:2]
