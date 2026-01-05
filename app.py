@@ -24,7 +24,7 @@ import pytz
 import random
 from reportlab.lib.units import  mm
 import io
-import requests
+import requests as http_request
 from flask import send_file, jsonify
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
@@ -38,7 +38,7 @@ from google.auth.transport import requests as google_requests
 
 load_dotenv()
 
-access_token = os.getenv("TOKEN_ML_TST")
+access_token = os.getenv("TOKEN_ML")
 SECRET_KEY = os.getenv("SECRET_JWT")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
@@ -344,7 +344,7 @@ def validar_turnstile(token, ip_usuario):
         'remoteip': ip_usuario
     }
     try:
-        response = requests.post(url, data=payload, timeout=5)
+        response = http_request.post(url, data=payload, timeout=5)
         return response.json().get('success', False)
     except:
         return False
@@ -1284,7 +1284,6 @@ def processar_pagamento(cliente_id, id_compra):
         resultado = pagamento["response"]
 
         if "id" not in resultado:
-            # Se o MP retornar erro sem ID
             return jsonify({'erro': 'Erro no Mercado Pago', 'detalhes': resultado}), 400
 
         compra.mercadopago_payment_id = str(resultado.get('id'))
@@ -1353,29 +1352,6 @@ def processar_pagamento(cliente_id, id_compra):
         return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
 
 
-def validar_issuer_id(issuer_id, payment_method_id, access_token):
-    url = f"https://api.mercadopago.com/v1/payment_methods/card_issuers"
-    headers = {
-        "Authorization": f"Bearer {access_token}"
-    }
-    params = {
-        "payment_method_id": payment_method_id
-    }
-
-    response = requests.get(url, headers=headers, params=params)
-
-    if response.status_code != 200:
-        print(f"Erro ao consultar emissores: {response.status_code}")
-        return False
-
-    emissores = response.json()
-
-    # Verifica se o issuer_id está na lista e está com status ativo
-    for emissor in emissores:
-        if str(emissor.get("id")) == str(issuer_id) and emissor.get("status") == "active":
-            return True
-
-    return False
 
 @app.route('/pagamento/cartao/<int:id_compra>', methods=['POST'])
 @token_requerido
@@ -1525,8 +1501,6 @@ def processar_pagamento_cartao(cliente_id, id_compra):
     if not compra:
         return jsonify({'erro': 'Compra não encontrada'}), 404
 
-    # if not validar_issuer_id(issuer_id,payment_method_id,access_token):
-    #     return jsonify({'erro': 'O banco emissor do cartão não é válido'}), 403
 
     if compra.id_cliente != int(cliente_id):
         return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
@@ -1590,8 +1564,9 @@ def processar_pagamento_cartao(cliente_id, id_compra):
                     db.session.add(compra_proc)
 
             cliente = Cliente.query.get(compra.id_cliente)
+            enderecos = Endereco.query.filter_by(cliente_id=compra.id_cliente).first()
             cpf_cnpj = cliente.cpfCnpj if cliente else None
-            endereco = f"{cliente.rua}, {cliente.numero}-{cliente.complemento}, {cliente.cidade}/{cliente.estado}" if cliente else None
+            endereco = f"{enderecos.rua}, {enderecos.numero}-{enderecos.complemento}, {enderecos.cidade}/{enderecos.estado}" if cliente else None
             nomeCompleto = f"{cliente.nome} {cliente.sobrenome}" if cliente else None
 
             recibo = Recibo(
@@ -2183,11 +2158,15 @@ def listar_produtos():
 })
 def cadastrar_endereco(cliente_id):
     data = request.get_json()
+    cep_limpo = data['cep'].replace('-', '').replace('.', '')
+    if len(cep_limpo) > 8:
+        return jsonify({'erro': 'CEP inválido. Deve conter apenas 8 dígitos.'}), 400
+
     novo_endereco = Endereco(
         cliente_id=cliente_id,
         apelido=data['apelido'],
         rua=data['rua'],
-        cep=data['cep'],
+        cep=cep_limpo,  # Usa a variável limpa
         numero=data['numero'],
         complemento=data.get('complemento'),
         cidade=data['cidade'],
@@ -3866,7 +3845,7 @@ REMETENTE_CONFIG = {
 def fetch_image_as_bytes(url):
     """Busca a imagem e retorna um BytesIO seguro"""
     try:
-        response = requests.get(url, timeout=3)
+        response = http_request.get(url, timeout=3)
         if response.status_code == 200:
             return io.BytesIO(response.content)
     except:
@@ -4380,35 +4359,27 @@ def login_google():
     token = data.get('token')
 
     try:
-        # 1. Valida o token com o Google
+        time.sleep(2)
         idinfo = id_token.verify_oauth2_token(token, google_requests.Request(), GOOGLE_CLIENT_ID)
         email = idinfo['email']
 
-        # 2. Verifica se o usuário já existe
         cliente = Cliente.query.filter_by(email=email).first()
-        is_new_user = False
 
         if not cliente:
-            is_new_user = True
-            # Cria o usuário com o que o Google nos dá
-            # Deixamos campos obrigatórios com placeholder ou vazios
             cliente = Cliente(
                 nome=idinfo.get('given_name', 'Usuário'),
                 sobrenome=idinfo.get('family_name', 'Google'),
                 email=email,
-                senha="LOGIN_SOCIAL_GOOGLE",  # Flag para saber que não tem senha comum
+                senha="LOGIN_SOCIAL_GOOGLE",
                 telefone="",
-                cpfCnpj=f"G-{idinfo['sub'][:12]}",  # Geramos um ID temporário
-                twofa_ativo=False  # Login social geralmente pula o 2FA interno (ou você pode exigir)
+                cpfCnpj=f"G-{idinfo['sub'][:12]}",
+                twofa_ativo=False
             )
             db.session.add(cliente)
             db.session.commit()
 
-        # 3. Gera o Token do seu sistema
         token_sistema = gerar_token(cliente.id)
 
-        # 4. Verifica se faltam dados (Onboarding necessário?)
-        # Se cpfCnpj começar com 'G-' ou telefone estiver vazio, precisa de onboarding
         needs_onboarding = cliente.cpfCnpj.startswith('G-') or not cliente.telefone
 
         return jsonify({
