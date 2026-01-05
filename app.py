@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -43,6 +45,7 @@ SECRET_KEY = os.getenv("SECRET_JWT")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
 CF_TOGGLE = os.getenv('CF_TOGGLE') == 'True'
+MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET")
 
 sdk = mercadopago.SDK(access_token)
 
@@ -4731,6 +4734,59 @@ def login_google():
 
     except ValueError:
         return jsonify({'erro': 'Token do Google inválido'}), 400
+
+
+@app.route('/webhook/mercadopago', methods=['POST'])
+def mercadopago_webhook():
+    x_signature = request.headers.get('x-signature')
+    x_request_id = request.headers.get('x-request-id')
+    data = request.get_json()
+
+
+    if not is_valid_signature(x_signature, x_request_id, data):
+        return jsonify({'error': 'Invalid signature'}), 403
+
+
+    topic = data.get('type') or data.get('topic')
+    resource_id = data.get('data', {}).get('id')
+
+    if topic == 'payment':
+        print(f"Recebi notificação de pagamento ID: {resource_id}")
+
+    return jsonify({'status': 'ok'}), 200
+
+
+def is_valid_signature(x_signature, x_request_id, data_json):
+    """
+    Valida se a notificação veio realmente do Mercado Pago usando HMAC SHA256.
+    """
+    if not x_signature or not MP_WEBHOOK_SECRET:
+        print("Aviso: Validação de assinatura ignorada (falta secret ou header).")
+        return True
+
+    try:
+        resource_id = data_json.get('data', {}).get('id')
+        if not resource_id:
+            resource_id = data_json.get('id')
+
+        parts = {k: v for k, v in [p.split('=') for p in x_signature.split(',')]}
+        ts = parts.get('ts')
+        hash_recebido = parts.get('v1')
+
+        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts};"
+
+        hmac_obj = hmac.new(
+            MP_WEBHOOK_SECRET.encode('utf-8'),
+            manifest.encode('utf-8'),
+            hashlib.sha256
+        )
+        hash_esperado = hmac_obj.hexdigest()
+
+        return hmac.compare_digest(hash_esperado, hash_recebido)
+
+    except Exception as e:
+        print(f"Erro na validação de assinatura: {e}")
+        return False
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)
