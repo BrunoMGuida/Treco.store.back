@@ -4784,5 +4784,14 @@ def is_valid_signature(x_signature, x_request_id, data_json):
         print(f"Erro na validação de assinatura: {e}")
         return False
 
+
+@app.route("/keep-alive", methods=["GET"])
+def keep_alive():
+    return jsonify({
+        "status": "ok",
+        "message": "Back A ativo"
+    }), 200
+
+
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)
