@@ -4222,135 +4222,135 @@ def obter_produtos_mais_vendidos():
     except Exception as e:
         return jsonify({'erro': 'Erro ao buscar produtos mais vendidos', 'detalhes': str(e)}), 500
 
-@app.route('/pagamento/teste/aprovar', methods=['POST'])
-@swag_from({
-    'tags': ['Pagamento - Teste'],
-    'summary': 'Simula aprovação de pagamento em ambiente de teste',
-    'description': (
-        'Endpoint exclusivo para ambiente de TESTE. '
-        'Simula um pagamento aprovado sem consultar o Mercado Pago. '
-        'Executa todo o fluxo de aprovação: atualização da compra, '
-        'registro dos itens processados e geração de recibo.'
-    ),
-    'consumes': ['application/json'],
-    'parameters': [
-        {
-            'name': 'body',
-            'in': 'body',
-            'required': True,
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'id_compra': {
-                        'type': 'integer',
-                        'example': 12345
-                    }
-                },
-                'required': ['id_compra']
-            }
-        }
-    ],
-    'responses': {
-        200: {
-            'description': 'Pagamento simulado com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'mensagem': {'type': 'string'},
-                    'id_compra': {'type': 'integer'},
-                    'status_anterior': {'type': 'string'},
-                    'novo_status': {'type': 'string'}
-                }
-            }
-        },
-        400: {
-            'description': 'Requisição inválida (compra não pendente ou id ausente)'
-        },
-        403: {
-            'description': 'Endpoint não disponível em produção'
-        },
-        404: {
-            'description': 'Compra não encontrada'
-        },
-        500: {
-            'description': 'Erro interno ao simular pagamento'
-        }
-    }
-})
-def simular_pagamento_aprovado():
+# @app.route('/pagamento/teste/aprovar', methods=['POST'])
+# @swag_from({
+#     'tags': ['Pagamento - Teste'],
+#     'summary': 'Simula aprovação de pagamento em ambiente de teste',
+#     'description': (
+#         'Endpoint exclusivo para ambiente de TESTE. '
+#         'Simula um pagamento aprovado sem consultar o Mercado Pago. '
+#         'Executa todo o fluxo de aprovação: atualização da compra, '
+#         'registro dos itens processados e geração de recibo.'
+#     ),
+#     'consumes': ['application/json'],
+#     'parameters': [
+#         {
+#             'name': 'body',
+#             'in': 'body',
+#             'required': True,
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'id_compra': {
+#                         'type': 'integer',
+#                         'example': 12345
+#                     }
+#                 },
+#                 'required': ['id_compra']
+#             }
+#         }
+#     ],
+#     'responses': {
+#         200: {
+#             'description': 'Pagamento simulado com sucesso',
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'mensagem': {'type': 'string'},
+#                     'id_compra': {'type': 'integer'},
+#                     'status_anterior': {'type': 'string'},
+#                     'novo_status': {'type': 'string'}
+#                 }
+#             }
+#         },
+#         400: {
+#             'description': 'Requisição inválida (compra não pendente ou id ausente)'
+#         },
+#         403: {
+#             'description': 'Endpoint não disponível em produção'
+#         },
+#         404: {
+#             'description': 'Compra não encontrada'
+#         },
+#         500: {
+#             'description': 'Erro interno ao simular pagamento'
+#         }
+#     }
+# })
+# def simular_pagamento_aprovado():
 
-    data = request.get_json()
-    id_compra = data.get('id_compra')
+#     data = request.get_json()
+#     id_compra = data.get('id_compra')
 
-    if not id_compra:
-        return jsonify({'erro': 'id_compra é obrigatório'}), 400
+#     if not id_compra:
+#         return jsonify({'erro': 'id_compra é obrigatório'}), 400
 
-    compra = Compra.query.get(id_compra)
+#     compra = Compra.query.get(id_compra)
 
-    if not compra:
-        return jsonify({'erro': 'Compra não encontrada'}), 404
+#     if not compra:
+#         return jsonify({'erro': 'Compra não encontrada'}), 404
 
-    if compra.situacao_pagamento != 'pendente':
-        return jsonify({
-            'erro': 'Compra não está pendente',
-            'status_atual': compra.situacao_pagamento
-        }), 400
+#     if compra.situacao_pagamento != 'pendente':
+#         return jsonify({
+#             'erro': 'Compra não está pendente',
+#             'status_atual': compra.situacao_pagamento
+#         }), 400
 
-    try:
-        status_anterior = compra.situacao_pagamento
-        compra.situacao_pagamento = 'aprovado'
-        compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
-        db.session.add(compra)
+#     try:
+#         status_anterior = compra.situacao_pagamento
+#         compra.situacao_pagamento = 'aprovado'
+#         compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
+#         db.session.add(compra)
 
-        for item in compra.itens:
-            db.session.add(CompraProcessada(
-                id_compra=compra.id,
-                id_cliente=compra.id_cliente,
-                descricao=item.descricao,
-                quantidade=item.quantidade,
-                valor_total=item.valor_total
-            ))
+#         for item in compra.itens:
+#             db.session.add(CompraProcessada(
+#                 id_compra=compra.id,
+#                 id_cliente=compra.id_cliente,
+#                 descricao=item.descricao,
+#                 quantidade=item.quantidade,
+#                 valor_total=item.valor_total
+#             ))
 
-        cliente = Cliente.query.get(compra.id_cliente)
+#         cliente = Cliente.query.get(compra.id_cliente)
 
-        endereco_formatado = "Endereço não encontrado"
-        if compra.id_endereco:
-            end_obj = Endereco.query.get(compra.id_endereco)
-            if end_obj:
-                endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
-                if end_obj.complemento:
-                    endereco_formatado += f" - {end_obj.complemento}"
-                endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
+#         endereco_formatado = "Endereço não encontrado"
+#         if compra.id_endereco:
+#             end_obj = Endereco.query.get(compra.id_endereco)
+#             if end_obj:
+#                 endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+#                 if end_obj.complemento:
+#                     endereco_formatado += f" - {end_obj.complemento}"
+#                 endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
 
-        nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
+#         nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
 
-        db.session.add(Recibo(
-            id_compra=compra.id,
-            id_cliente=compra.id_cliente,
-            valor_total=round(compra.valor_total(), 2),
-            stripe_charge_id='TESTE',
-            status_pagamento='approved',
-            cpf_cnpj=cliente.cpfCnpj if cliente else None,
-            nome_cliente=nome_completo,
-            endereco_cliente=endereco_formatado,
-            email_cliente=cliente.email if cliente else None,
-        ))
+#         db.session.add(Recibo(
+#             id_compra=compra.id,
+#             id_cliente=compra.id_cliente,
+#             valor_total=round(compra.valor_total(), 2),
+#             stripe_charge_id='TESTE',
+#             status_pagamento='approved',
+#             cpf_cnpj=cliente.cpfCnpj if cliente else None,
+#             nome_cliente=nome_completo,
+#             endereco_cliente=endereco_formatado,
+#             email_cliente=cliente.email if cliente else None,
+#         ))
 
-        db.session.commit()
+#         db.session.commit()
 
-        return jsonify({
-            'mensagem': 'Pagamento simulado com sucesso (TESTE)',
-            'id_compra': compra.id,
-            'status_anterior': status_anterior,
-            'novo_status': 'aprovado'
-        }), 200
+#         return jsonify({
+#             'mensagem': 'Pagamento simulado com sucesso (TESTE)',
+#             'id_compra': compra.id,
+#             'status_anterior': status_anterior,
+#             'novo_status': 'aprovado'
+#         }), 200
 
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({
-            'erro': 'Erro ao simular pagamento',
-            'detalhe': str(e)
-        }), 500
+#     except Exception as e:
+#         db.session.rollback()
+#         return jsonify({
+#             'erro': 'Erro ao simular pagamento',
+#             'detalhe': str(e)
+#         }), 500
 
 
 @app.route('/login/google', methods=['POST'])
