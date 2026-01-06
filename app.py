@@ -34,9 +34,9 @@ from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
 from datetime import datetime
 from google.oauth2 import id_token
-from google.auth.transport import requests
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
+from supabase import create_client, Client
 
 load_dotenv()
 
@@ -46,8 +46,12 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
 CF_TOGGLE = os.getenv('CF_TOGGLE') == 'True'
 MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET")
 
 sdk = mercadopago.SDK(access_token)
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 app = Flask(__name__)
 CORS(app)
@@ -101,6 +105,37 @@ def gerar_token(user_id):
     token = jwt.encode(payload, SECRET_KEY, algorithm='HS256')
     return token
 
+
+def upload_supabase(file, folder="produtos"):
+    """
+    Envia arquivo para o Supabase e retorna a URL pública.
+    """
+    try:
+        # Gera um nome único para evitar sobrescrita
+        filename = secure_filename(file.filename)
+        file_ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'jpg'
+        unique_name = f"{folder}/{uuid.uuid4()}.{file_ext}"
+
+        # Lê os bytes do arquivo
+        file_content = file.read()
+
+        # Upload para o Supabase
+        res = supabase.storage.from_(SUPABASE_BUCKET).upload(
+            path=unique_name,
+            file=file_content,
+            file_options={"content-type": file.content_type}
+        )
+
+        # Obter URL Pública
+        public_url = supabase.storage.from_(SUPABASE_BUCKET).get_public_url(unique_name)
+
+        # Resetar o ponteiro do arquivo caso precise ser lido novamente (boa prática)
+        file.seek(0)
+
+        return public_url
+    except Exception as e:
+        print(f"Erro no upload Supabase: {e}")
+        return None
 
 def verificar_token(token):
     try:
@@ -2138,7 +2173,6 @@ def allowed_file(filename):
             'required': True,
             'description': 'Bearer <token>'
         },
-        # ... outros campos (nome, descricao, preco, etc) mantidos ...
         {
             'name': 'nome', 'in': 'formData', 'type': 'string', 'required': True
         },
@@ -2171,7 +2205,7 @@ def allowed_file(filename):
             'type': 'file',
             'required': False,
             'description': 'Múltiplos arquivos para galeria (selecione vários)',
-            'allowMultiple': True  # Nota: Nem todo Swagger UI renderiza isso bem, mas a API aceitará
+            'allowMultiple': True
         }
     ],
     'responses': {
@@ -2191,14 +2225,18 @@ def cadastrar_produto_com_imagem(client_id):
     if capa.filename == '':
         return jsonify({'erro': 'Nenhum arquivo selecionado para capa'}), 400
 
-    filename_capa = None
-
+    # --- ALTERAÇÃO AQUI: Upload para Supabase em vez de salvar local ---
+    imagem_url = None
     if capa and allowed_file(capa.filename):
-        filename_capa = secure_filename(capa.filename)
-        capa.save(os.path.join(current_app.static_folder, 'uploads', filename_capa))
-    else:
-        return jsonify({'erro': 'Arquivo de capa inválido'}), 400
+        # Chama a função helper que envia para o bucket e retorna a URL pública
+        imagem_url = upload_supabase(capa, folder="produtos")
 
+        if not imagem_url:
+            return jsonify({'erro': 'Falha ao fazer upload da imagem de capa no Supabase'}), 500
+    else:
+        return jsonify({'erro': 'Arquivo de capa inválido (extensão não permitida)'}), 400
+
+    # 2. Captura dos dados do formulário
     try:
         nome = request.form.get('nome')
         descricao = request.form.get('descricao')
@@ -2211,19 +2249,20 @@ def cadastrar_produto_com_imagem(client_id):
             especificacoes_json = json.loads(request.form.get('especificacoes'))
 
     except (ValueError, TypeError):
-        return jsonify({'erro': 'Dados do formulário inválidos'}), 400
+        return jsonify({'erro': 'Dados do formulário inválidos (verifique preços e quantidades)'}), 400
     except json.JSONDecodeError:
         return jsonify({'erro': 'JSON de especificações inválido'}), 400
 
     if not Categoria.query.get(id_categoria):
         return jsonify({'erro': 'Categoria não encontrada'}), 404
 
+    # 3. Criação do Objeto Produto
     novo_produto = Produto(
         nome=nome,
         descricao=descricao,
         preco_unitario=preco_unitario,
         quantidade=quantidade,
-        imagem=f'static/uploads/{filename_capa}',
+        imagem=imagem_url,
         id_categoria=id_categoria,
         especificacoes=especificacoes_json
     )
@@ -2234,22 +2273,26 @@ def cadastrar_produto_com_imagem(client_id):
         db.session.flush()
     except Exception as e:
         db.session.rollback()
-        return jsonify({'erro': 'Erro ao iniciar cadastro', 'detalhes': str(e)}), 500
+        return jsonify({'erro': 'Erro ao iniciar cadastro no banco', 'detalhes': str(e)}), 500
 
     imagens_galeria = request.files.getlist('galeria')
 
     if imagens_galeria:
         for img in imagens_galeria:
-            if img.filename and allowed_file(img.filename):
-                fname = secure_filename(img.filename)
-                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
-                img.save(path_destino)
 
-                nova_img_bd = ProdutoImagem(
-                    caminho=f'static/uploads/{fname}',
-                    produto=novo_produto
-                )
-                db.session.add(nova_img_bd)
+            if img.filename and allowed_file(img.filename):
+
+
+                url_galeria = upload_supabase(img, folder="galeria")
+
+                if url_galeria:
+                    nova_img_bd = ProdutoImagem(
+                        caminho=url_galeria,  # URL do Supabase
+                        produto=novo_produto
+                    )
+                    db.session.add(nova_img_bd)
+                else:
+                    print(f"Erro ao fazer upload de uma imagem da galeria: {img.filename}")
 
     try:
         db.session.commit()
@@ -2527,6 +2570,7 @@ def deletar_endereco(cliente_id, id):
     'summary': 'Consultar produto por ID',
     'description': 'Retorna os dados do produto identificado pelo ID.',
     'parameters': [
+
         {
             'name': 'produto_id',
             'in': 'path',
@@ -2552,7 +2596,7 @@ def deletar_endereco(cliente_id, id):
         404: {'description': 'Produto não encontrado'}
     }
 })
-def consultar_produto(client_id,produto_id):
+def consultar_produto(produto_id):
     produto = Produto.query.get_or_404(produto_id)
     return jsonify(produto.to_dict())
 
@@ -2561,7 +2605,7 @@ def consultar_produto(client_id,produto_id):
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Atualizar produto, especificações e gerenciar galeria',
+    'summary': 'Atualizar produto, especificações e gerenciar galeria (Supabase)',
     'description': 'Atualiza dados básicos, substitui capa, adiciona novas fotos à galeria ou remove fotos existentes.',
     'consumes': ['multipart/form-data'],
     'parameters': [
@@ -2611,7 +2655,8 @@ def consultar_produto(client_id,produto_id):
     'responses': {
         200: {'description': 'Produto atualizado com sucesso'},
         400: {'description': 'Erro de validação ou JSON inválido'},
-        404: {'description': 'Produto não encontrado'}
+        404: {'description': 'Produto não encontrado'},
+        500: {'description': 'Erro no upload ou banco de dados'}
     }
 })
 def atualizar_produto(client_id, produto_id):
@@ -2620,24 +2665,23 @@ def atualizar_produto(client_id, produto_id):
 
     produto = Produto.query.get_or_404(produto_id)
 
-    # 1. Atualização da FOTO DE CAPA (Substituição)
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
-            filename = secure_filename(nova_capa.filename)
-            upload_path = os.path.join(current_app.static_folder, 'uploads', filename)
-            nova_capa.save(upload_path)
 
-            # Aqui você poderia deletar o arquivo físico antigo se quisesse limpar espaço
-            produto.imagem = f'static/uploads/{filename}'
+            nova_url_capa = upload_supabase(nova_capa, folder="produtos")
+
+            if nova_url_capa:
+
+                produto.imagem = nova_url_capa
+            else:
+                return jsonify({'erro': 'Falha ao enviar nova capa para o Supabase'}), 500
         else:
             return jsonify({'erro': 'Tipo de arquivo não permitido para capa'}), 400
 
-    # 2. Atualização de CAMPOS BÁSICOS
     if request.form.get('nome'): produto.nome = request.form.get('nome')
     if request.form.get('descricao'): produto.descricao = request.form.get('descricao')
 
-    # Tratamento numérico seguro
     try:
         if request.form.get('quantidade'):
             produto.quantidade = int(request.form.get('quantidade'))
@@ -2652,7 +2696,6 @@ def atualizar_produto(client_id, produto_id):
     except ValueError:
         return jsonify({'erro': 'Erro de formatação nos campos numéricos'}), 400
 
-    # 3. Atualização das ESPECIFICAÇÕES (JSON)
     especificacoes_str = request.form.get('especificacoes')
     if especificacoes_str:
         try:
@@ -2660,47 +2703,41 @@ def atualizar_produto(client_id, produto_id):
         except json.JSONDecodeError:
             return jsonify({'erro': 'JSON de especificações inválido'}), 400
 
-    # ---------------------------------------------------------
-    # 4. GALERIA: Adicionar NOVAS imagens (Append)
-    # ---------------------------------------------------------
+
     novas_imagens_galeria = request.files.getlist('galeria')
     if novas_imagens_galeria:
         for img in novas_imagens_galeria:
             if img.filename and allowed_file(img.filename):
-                fname = secure_filename(img.filename)
-                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
-                img.save(path_destino)
 
-                # Cria o registro na tabela secundária
-                nova_foto_db = ProdutoImagem(
-                    caminho=f'static/uploads/{fname}',
-                    produto=produto  # SQLAlchemy já vincula pelo objeto
-                )
-                db.session.add(nova_foto_db)
+                url_galeria = upload_supabase(img, folder="galeria")
 
-    # ---------------------------------------------------------
-    # 5. GALERIA: Remover imagens ESPECÍFICAS (Delete)
-    # ---------------------------------------------------------
-    # Espera receber uma string JSON, ex: "[10, 25, 33]" contendo os IDs da tabela ProdutoImagem
+                if url_galeria:
+                    nova_img_bd = ProdutoImagem(
+                        caminho=url_galeria,
+                        produto=produto
+                    )
+                    db.session.add(nova_img_bd)
+                else:
+                    print(f"Erro ao enviar imagem da galeria: {img.filename}")
+
+
     imagens_remover_str = request.form.get('imagens_remover')
     if imagens_remover_str:
         try:
             ids_para_deletar = json.loads(imagens_remover_str)
             if isinstance(ids_para_deletar, list):
-                # Busca as imagens que pertencem a este produto E estão na lista de exclusão
+
                 imagens_db = ProdutoImagem.query.filter(
                     ProdutoImagem.id.in_(ids_para_deletar),
                     ProdutoImagem.id_produto == produto.id
                 ).all()
 
                 for img_db in imagens_db:
-                    # Opcional: Remover arquivo físico
-                    # if os.path.exists(img_db.caminho): os.remove(...)
                     db.session.delete(img_db)
+
         except json.JSONDecodeError:
             return jsonify({'erro': 'Formato inválido em imagens_remover. Use uma lista JSON de IDs.'}), 400
 
-    # Commit final de todas as alterações
     try:
         db.session.commit()
     except Exception as e:
@@ -2710,11 +2747,33 @@ def atualizar_produto(client_id, produto_id):
     return jsonify(produto.to_dict()), 200
 
 
+def get_bucket_path(url):
+    """
+    Transforma a URL completa do Supabase no caminho relativo do arquivo.
+    Ex: https://.../object/public/uploads/produtos/foto.jpg -> produtos/foto.jpg
+    """
+    if not url:
+        return None
+
+    if "supabase.co" not in url:
+        return None
+
+    try:
+        token = f"/object/public/{SUPABASE_BUCKET}/"
+        parts = url.split(token)
+
+        if len(parts) > 1:
+            return parts[1]
+    except Exception as e:
+        print(f"Erro ao extrair path: {e}")
+
+    return None
+
 @app.route('/estoque/produtos/<int:produto_id>', methods=['DELETE'])
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Excluir produto (limpa galeria) ou reduzir estoque',
+    'summary': 'Excluir produto e remover arquivos do Supabase',
     'responses': {
         200: {'description': 'Sucesso'},
         404: {'description': 'Produto não encontrado'}
@@ -2732,29 +2791,37 @@ def excluir_produto(client_id, produto_id):
 
         quantidade_param = request.args.get('quantidade', default=None, type=int)
 
-        # CENÁRIO 1: EXCLUSÃO TOTAL
+        # CENÁRIO 1: EXCLUSÃO TOTAL (Remove do Banco e do Supabase)
         if quantidade_param is None or quantidade_param >= produto.quantidade:
 
-            # 1. Remover arquivo da CAPA
-            if produto.imagem:
-                caminho_capa = os.path.join(current_app.root_path, produto.imagem)
-                if os.path.exists(caminho_capa):
-                    os.remove(caminho_capa)
+            # Lista para acumular os caminhos dos arquivos a serem deletados
+            arquivos_para_deletar = []
 
-            # 2. Remover arquivos da GALERIA
-            # --- A CORREÇÃO ESTÁ AQUI EMBAIXO ---
-            # Antes estava produto.imagens, agora mudamos para o nome que está no seu model:
+            # 1. Prepara a CAPA
+            if produto.imagem:
+                path_capa = get_bucket_path(produto.imagem)
+                if path_capa:
+                    arquivos_para_deletar.append(path_capa)
+
+            # 2. Prepara a GALERIA
             if produto.imagens_galeria:
                 for foto in produto.imagens_galeria:
-                    caminho_foto = os.path.join(current_app.root_path, foto.caminho)
-                    if os.path.exists(caminho_foto):
-                        os.remove(caminho_foto)
+                    path_foto = get_bucket_path(foto.caminho)
+                    if path_foto:
+                        arquivos_para_deletar.append(path_foto)
 
-            # 3. Remover do Banco de Dados
-            # O cascade='all, delete-orphan' no model fará a limpeza das linhas na tabela 'produto_imagens'
+            # 3. Executa a exclusão no Supabase (em lote)
+            if arquivos_para_deletar:
+                try:
+                    res = supabase.storage.from_(SUPABASE_BUCKET).remove(arquivos_para_deletar)
+                    print(f"Arquivos removidos do Supabase: {len(arquivos_para_deletar)}")
+                except Exception as e:
+                    print(f"Erro ao deletar arquivos do Supabase: {e}")
+                    # Não interrompe o fluxo, continua para deletar do banco
+
+            # 4. Remove do Banco de Dados
             db.session.delete(produto)
-
-            mensagem = "Produto e todas as suas imagens foram removidos."
+            mensagem = "Produto e imagens removidos com sucesso."
 
         # CENÁRIO 2: APENAS BAIXA NO ESTOQUE
         else:
@@ -2768,7 +2835,6 @@ def excluir_produto(client_id, produto_id):
         db.session.rollback()
         print(f"Erro ao excluir: {e}")
         return jsonify({'erro': 'Erro ao processar exclusão', 'detalhes': str(e)}), 500
-
 
 @app.route('/uploads/<path:filename>', methods=['GET'])
 def serve_uploads(filename):
