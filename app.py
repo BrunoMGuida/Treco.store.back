@@ -3,7 +3,6 @@ import hmac
 import json
 import os
 import uuid
-from functools import wraps
 import pyotp
 import qrcode
 import time
@@ -11,12 +10,10 @@ import base64
 from flask_cors import CORS
 import bcrypt
 from flask import Flask, send_from_directory
-from flask_sqlalchemy import SQLAlchemy
 from flasgger import Swagger, swag_from
 from datetime import timezone
 from io import BytesIO
-import jwt
-from datetime import timedelta
+
 from flask import request, current_app
 from reportlab.graphics.barcode import code128
 from sqlalchemy import func, desc
@@ -37,11 +34,12 @@ from google.oauth2 import id_token
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
+from extensions import db,token_requerido,gerar_token
+from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
 
 access_token = os.getenv("TOKEN_ML")
-SECRET_KEY = os.getenv("SECRET_JWT")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
 CF_TOGGLE = os.getenv('CF_TOGGLE') == 'True'
@@ -55,7 +53,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 app = Flask(__name__)
 CORS(app)
-
+app.register_blueprint(cupons_bp)
 database_url = os.getenv('DATABASE_URL')
 
 if database_url and database_url.startswith("postgres://"):
@@ -63,8 +61,8 @@ if database_url and database_url.startswith("postgres://"):
 
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db.init_app(app)
 
-db = SQLAlchemy(app)
 saopaulo_tz = pytz.timezone("America/Sao_Paulo")
 swagger = Swagger(app)
 
@@ -97,13 +95,7 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
 
 UPLOAD_FOLDER = os.path.join(os.getcwd(), 'static', 'uploads')
 
-def gerar_token(user_id):
-    payload = {
-        'sub': str(user_id),
-        'exp': datetime.utcnow() + timedelta(minutes=120)
-    }
-    token = jwt.encode(payload, SECRET_KEY, algorithm='HS256')
-    return token
+
 
 
 def upload_supabase(file, folder="produtos"):
@@ -137,15 +129,7 @@ def upload_supabase(file, folder="produtos"):
         print(f"Erro no upload Supabase: {e}")
         return None
 
-def verificar_token(token):
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
-        return payload['sub']
-    except jwt.ExpiredSignatureError:
-        return None
-    except jwt.InvalidTokenError as e:
-        print(f"Token inválido: {e}")
-        return None
+
 
 def gerar_id_unico():
     while True:
@@ -350,27 +334,6 @@ class Estorno(db.Model):
 
 with app.app_context():
     db.create_all()
-
-
-def token_requerido(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        auth = request.headers.get('Authorization', None)
-        if not auth or not auth.startswith('Bearer '):
-            return jsonify({'erro': 'Token ausente ou inválido'}), 401
-
-        token = auth.split(' ')[1]
-        cliente_id = verificar_token(token)
-
-        if not cliente_id:
-            return jsonify({'erro': 'Token expirado ou inválido'}), 401
-
-        return f(cliente_id, *args, **kwargs)
-
-    return decorated
-
-
-
 
 def validar_turnstile(token, ip_usuario):
     if not CF_SECRET_KEY: return True
@@ -1150,13 +1113,12 @@ def atualizar_cliente(usuario_logado_id, id):
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
-    'summary': 'Cadastrar compra com opções de produto (Cor, Tamanho, etc)',
-    'description': 'Registra compra, valida estoque e concatena opções na descrição do item.',
+    'summary': 'Cadastrar compra (Modelo Enxuto)',
+    'description': 'Registra compra. Frete e Descontos são salvos como itens na lista.',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
-            'type': 'string',
             'required': True,
             'description': 'Bearer <token>'
         },
@@ -1167,10 +1129,10 @@ def atualizar_cliente(usuario_logado_id, id):
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'id_cliente': {'type': 'integer'},
                     'id_endereco': {'type': 'integer'},
+                    'cupom': {'type': 'string'},
                     'valor_frete': {'type': 'number'},
-                    'tipo_frete': {'type': 'string', 'example': 'PAC'},
+                    'tipo_frete': {'type': 'string'},
                     'itens': {
                         'type': 'array',
                         'items': {
@@ -1178,134 +1140,161 @@ def atualizar_cliente(usuario_logado_id, id):
                             'properties': {
                                 'id_produto': {'type': 'integer'},
                                 'quantidade': {'type': 'integer'},
-                                'opcoes': {
-                                    'type': 'object',
-                                    'description': 'Objeto com as variações. Ex: {"Cor": "Azul", "Tamanho": "G"}'
-                                }
+                                'opcoes': {'type': 'object'}
                             }
                         }
                     }
-                }
+                },
+                'required': ['id_endereco', 'itens']
             }
         }
     ],
     'responses': {
         201: {'description': 'Compra criada'},
         400: {'description': 'Erro de validação'},
-        404: {'description': 'Não encontrado'}
+        403: {'description': 'Erro de autenticação'}
     }
 })
 def cadastrar_compra(cliente_id_token):
     dados = request.json or {}
+    id_cliente = cliente_id_token
 
-    id_cliente = dados.get('id_cliente')
     id_endereco = dados.get('id_endereco')
     itens = dados.get('itens')
-    valor_frete = dados.get('valor_frete', 0.0)
-    tipo_frete = dados.get('tipo_frete', 'Entrega')  # Pega o tipo (PAC/SEDEX) ou usa padrão
+    codigo_cupom = dados.get('cupom')
+    valor_frete = float(dados.get('valor_frete', 0.0))
+    tipo_frete = dados.get('tipo_frete', 'Entrega')
 
     # 1. Validações Básicas
-    if not id_cliente or not id_endereco or not itens or not isinstance(itens, list) or len(itens) == 0:
-        return jsonify({'erro': 'Dados inválidos. id_cliente, id_endereco e itens são obrigatórios'}), 400
+    if not id_endereco or not itens:
+        return jsonify({'erro': 'Dados inválidos.'}), 400
 
-    # 2. Validação do Cliente
+    # Busca cliente para pegar o E-mail (Obrigatório no Model Compra)
     cliente = Cliente.query.get(id_cliente)
     if not cliente:
-        return jsonify({'erro': 'Cliente não encontrado'}), 404
+        return jsonify({'erro': 'Cliente não encontrado.'}), 404
 
-    # 3. Validação do Endereço
+    # Busca endereço
     endereco = Endereco.query.filter_by(id=id_endereco, cliente_id=id_cliente).first()
     if not endereco:
-        return jsonify({'erro': 'Endereço não encontrado ou não pertence a este cliente'}), 404
-
-    # 4. Validação e Preparação dos Produtos
-    produtos_afetados = []
-
-    for item in itens:
-        id_produto = item.get('id_produto')
-        quantidade = item.get('quantidade')
-
-        # --- AQUI ESTÁ A MUDANÇA: Captura as opções ---
-        opcoes = item.get('opcoes', {})  # Ex: {"Cor": "Amarelo", "Tamanho": "M"}
-
-        if not id_produto or not isinstance(quantidade, int) or quantidade <= 0:
-            return jsonify({'erro': 'Item inválido (ID ou Quantidade)'}), 400
-
-        produto = Produto.query.get(id_produto)
-        if not produto:
-            return jsonify({'erro': f'Produto ID {id_produto} não encontrado'}), 400
-
-        if produto.quantidade < quantidade:
-            return jsonify({'erro': f'Estoque insuficiente para o produto "{produto.nome}"'}), 400
-
-        # --- FORMATAÇÃO DA DESCRIÇÃO ---
-        descricao_final = produto.nome
-
-        # Se houver opções, formata a string
-        if opcoes and isinstance(opcoes, dict):
-            # Cria uma lista ["Cor: Amarelo", "Tamanho: M"]
-            lista_atributos = [f"{chave}: {valor}" for chave, valor in opcoes.items()]
-            # Junta com hífen: "Cor: Amarelo - Tamanho: M"
-            texto_opcoes = " - ".join(lista_atributos)
-            # Concatena ao nome: "Camisa Brasil - Cor: Amarelo - Tamanho: M"
-            descricao_final = f"{produto.nome} - {texto_opcoes}"
-
-        produtos_afetados.append({
-            'produto': produto,
-            'quantidade': quantidade,
-            'valor_unitario': produto.preco_unitario,
-            'descricao': descricao_final  # Usa a descrição formatada
-        })
+        return jsonify({'erro': 'Endereço inválido.'}), 404
 
     try:
-        # 5. Criação da Compra (Cabeçalho)
+        # --- ETAPA 1: Preparação (Sem salvar nada ainda) ---
+        lista_para_inserir = []
+        total_produtos_bruto = 0.0
+
+        for item in itens:
+            id_prod = item.get('id_produto')
+            qtd = item.get('quantidade')
+            opcoes = item.get('opcoes', {})
+
+            if not id_prod or qtd <= 0:
+                return jsonify({'erro': 'Item inválido'}), 400
+
+            produto = Produto.query.get(id_prod)
+            if not produto:
+                return jsonify({'erro': f'Produto {id_prod} não encontrado'}), 400
+
+            # Formata descrição: "Camisa - Cor: Azul"
+            descricao_final = produto.nome
+            if opcoes:
+                txt = " - ".join([f"{k}: {v}" for k, v in opcoes.items()])
+                descricao_final = f"{produto.nome} - {txt}"
+
+            preco_item = float(produto.preco_unitario)
+            total_produtos_bruto += (preco_item * qtd)
+
+            lista_para_inserir.append({
+                'tipo': 'produto',
+                'produto_obj': produto,  # Objeto para baixar estoque depois
+                'id_produto': id_prod,
+                'descricao': descricao_final,
+                'quantidade': qtd,
+                'valor_unitario': preco_item,
+                'valor_total': preco_item * qtd
+            })
+
+        # --- ETAPA 2: Cálculo do Desconto ---
+        valor_desconto = 0.0
+        if codigo_cupom:
+            cupom_obj = CupomService.buscar_por_codigo(codigo_cupom)
+            if cupom_obj:
+                CupomService.validar_regras(cupom_obj, id_cliente)
+                valor_desconto = CupomService.calcular_desconto(cupom_obj, total_produtos_bruto)
+
+        # --- ETAPA 3: Persistência (Transação) ---
+
+        # A. Cria a Compra (Apenas os campos que existem no Model)
         compra = Compra(
             id_cliente=id_cliente,
             id_endereco=id_endereco,
-            email=cliente.email,
+            email=cliente.email,  # Campo obrigatório do model
             situacao_pagamento='pendente',
             ref=gerar_ref_unico()
         )
         db.session.add(compra)
-        db.session.flush()
+        db.session.flush()  # Gera o compra.id
 
-        # 6. Criação dos Itens
-        for item in produtos_afetados:
-            produto_obj = item['produto']
-            qtd = item['quantidade']
+        # B. Insere Produtos e Baixa Estoque
+        for item in lista_para_inserir:
+            # Baixa Estoque Atômica
+            afetados = db.session.query(Produto).filter(
+                Produto.id == item['id_produto'],
+                Produto.quantidade >= item['quantidade']
+            ).update(
+                {Produto.quantidade: Produto.quantidade - item['quantidade']},
+                synchronize_session=False
+            )
 
-            item_compra = ItemCompra(
+            if afetados == 0:
+                raise ValueError(f"Estoque insuficiente para {item['descricao']}")
+
+            # Insere ItemCompra
+            db.session.add(ItemCompra(
                 id_compra=compra.id,
-                descricao=item['descricao'],  # Salva a descrição com as opções
-                quantidade=qtd,
+                id_produto=item['id_produto'],
+                descricao=item['descricao'],
+                quantidade=item['quantidade'],
                 valor_unitario=item['valor_unitario'],
-                valor_total=qtd * item['valor_unitario'],
-                id_produto=id_produto
-            )
-            db.session.add(item_compra)
+                valor_total=item['valor_total']
+            ))
 
-            # Baixa no estoque
-            produto_obj.quantidade -= qtd
-
-        # 7. Item de Frete
+        # C. Insere Frete como Item (Se houver)
         if valor_frete > 0:
-            item_frete = ItemCompra(
+            db.session.add(ItemCompra(
                 id_compra=compra.id,
-                descricao=f'Frete ({tipo_frete})',  # Ex: Frete (SEDEX)
+                id_produto=None,  # Frete não tem ID de produto
+                descricao=f'Frete ({tipo_frete})',
                 quantidade=1,
-                valor_unitario=float(valor_frete),
-                valor_total=float(valor_frete)
-            )
-            db.session.add(item_frete)
+                valor_unitario=valor_frete,
+                valor_total=valor_frete
+            ))
+
+        # D. Insere Desconto como Item Negativo (Se houver)
+        if valor_desconto > 0:
+            db.session.add(ItemCompra(
+                id_compra=compra.id,
+                id_produto=None,  # Desconto não tem ID de produto
+                descricao=f'Desconto Cupom: {codigo_cupom}',
+                quantidade=1,
+                valor_unitario=-valor_desconto,  # Negativo!
+                valor_total=-valor_desconto  # Negativo!
+            ))
+
+            # Queima o cupom
+            CupomService.consumir_cupom_interno(codigo_cupom, id_cliente, compra.id)
 
         db.session.commit()
+        return jsonify({'id_compra': compra.id, 'msg': 'Compra realizada com sucesso'}), 201
 
-        return jsonify({'id_compra': compra.id, 'mensagem': 'Compra cadastrada com sucesso'}), 201
-
+    except ValueError as ve:
+        db.session.rollback()
+        return jsonify({'erro': str(ve)}), 400
     except Exception as e:
         db.session.rollback()
-        print(f"Erro no cadastro de compra: {e}")  # Log para debug
-        return jsonify({'erro': 'Erro ao processar compra', 'detalhes': str(e)}), 500
+        print(f"Erro crítico compra: {e}")
+        return jsonify({'erro': 'Erro interno ao processar compra'}), 500
 
 
 @app.route('/compras/<int:id_compra>', methods=['GET'])
@@ -4627,135 +4616,135 @@ def obter_produtos_mais_vendidos():
     except Exception as e:
         return jsonify({'erro': 'Erro ao buscar produtos mais vendidos', 'detalhes': str(e)}), 500
 
-@app.route('/pagamento/teste/aprovar', methods=['POST'])
-@swag_from({
-    'tags': ['Pagamento - Teste'],
-    'summary': 'Simula aprovação de pagamento em ambiente de teste',
-    'description': (
-        'Endpoint exclusivo para ambiente de TESTE. '
-        'Simula um pagamento aprovado sem consultar o Mercado Pago. '
-        'Executa todo o fluxo de aprovação: atualização da compra, '
-        'registro dos itens processados e geração de recibo.'
-    ),
-    'consumes': ['application/json'],
-    'parameters': [
-        {
-            'name': 'body',
-            'in': 'body',
-            'required': True,
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'id_compra': {
-                        'type': 'integer',
-                        'example': 12345
-                    }
-                },
-                'required': ['id_compra']
-            }
-        }
-    ],
-    'responses': {
-        200: {
-            'description': 'Pagamento simulado com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'mensagem': {'type': 'string'},
-                    'id_compra': {'type': 'integer'},
-                    'status_anterior': {'type': 'string'},
-                    'novo_status': {'type': 'string'}
-                }
-            }
-        },
-        400: {
-            'description': 'Requisição inválida (compra não pendente ou id ausente)'
-        },
-        403: {
-            'description': 'Endpoint não disponível em produção'
-        },
-        404: {
-            'description': 'Compra não encontrada'
-        },
-        500: {
-            'description': 'Erro interno ao simular pagamento'
-        }
-    }
-})
-def simular_pagamento_aprovado():
-
-    data = request.get_json()
-    id_compra = data.get('id_compra')
-
-    if not id_compra:
-        return jsonify({'erro': 'id_compra é obrigatório'}), 400
-
-    compra = Compra.query.get(id_compra)
-
-    if not compra:
-        return jsonify({'erro': 'Compra não encontrada'}), 404
-
-    if compra.situacao_pagamento != 'pendente':
-        return jsonify({
-            'erro': 'Compra não está pendente',
-            'status_atual': compra.situacao_pagamento
-        }), 400
-
-    try:
-        status_anterior = compra.situacao_pagamento
-        compra.situacao_pagamento = 'aprovado'
-        compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
-        db.session.add(compra)
-
-        for item in compra.itens:
-            db.session.add(CompraProcessada(
-                id_compra=compra.id,
-                id_cliente=compra.id_cliente,
-                descricao=item.descricao,
-                quantidade=item.quantidade,
-                valor_total=item.valor_total
-            ))
-
-        cliente = Cliente.query.get(compra.id_cliente)
-
-        endereco_formatado = "Endereço não encontrado"
-        if compra.id_endereco:
-            end_obj = Endereco.query.get(compra.id_endereco)
-            if end_obj:
-                endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
-                if end_obj.complemento:
-                    endereco_formatado += f" - {end_obj.complemento}"
-                endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
-
-        nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
-
-        db.session.add(Recibo(
-            id_compra=compra.id,
-            id_cliente=compra.id_cliente,
-            valor_total=round(compra.valor_total(), 2),
-            stripe_charge_id='TESTE',
-            status_pagamento='approved',
-            cpf_cnpj=cliente.cpfCnpj if cliente else None,
-            nome_cliente=nome_completo,
-            endereco_cliente=endereco_formatado,
-            email_cliente=cliente.email if cliente else None,
-        ))
-
-        db.session.commit()
-
-        return jsonify({
-            'mensagem': 'Pagamento simulado com sucesso (TESTE)',
-            'id_compra': compra.id,
-            'status_anterior': status_anterior,
-            'novo_status': 'aprovado'
-        }), 200
-
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({
-            'erro': 'Erro ao simular pagamento',
-            'detalhe': str(e)
-        }), 500
+# @app.route('/pagamento/teste/aprovar', methods=['POST'])
+# @swag_from({
+#     'tags': ['Pagamento - Teste'],
+#     'summary': 'Simula aprovação de pagamento em ambiente de teste',
+#     'description': (
+#         'Endpoint exclusivo para ambiente de TESTE. '
+#         'Simula um pagamento aprovado sem consultar o Mercado Pago. '
+#         'Executa todo o fluxo de aprovação: atualização da compra, '
+#         'registro dos itens processados e geração de recibo.'
+#     ),
+#     'consumes': ['application/json'],
+#     'parameters': [
+#         {
+#             'name': 'body',
+#             'in': 'body',
+#             'required': True,
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'id_compra': {
+#                         'type': 'integer',
+#                         'example': 12345
+#                     }
+#                 },
+#                 'required': ['id_compra']
+#             }
+#         }
+#     ],
+#     'responses': {
+#         200: {
+#             'description': 'Pagamento simulado com sucesso',
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'mensagem': {'type': 'string'},
+#                     'id_compra': {'type': 'integer'},
+#                     'status_anterior': {'type': 'string'},
+#                     'novo_status': {'type': 'string'}
+#                 }
+#             }
+#         },
+#         400: {
+#             'description': 'Requisição inválida (compra não pendente ou id ausente)'
+#         },
+#         403: {
+#             'description': 'Endpoint não disponível em produção'
+#         },
+#         404: {
+#             'description': 'Compra não encontrada'
+#         },
+#         500: {
+#             'description': 'Erro interno ao simular pagamento'
+#         }
+#     }
+# })
+# def simular_pagamento_aprovado():
+#
+#     data = request.get_json()
+#     id_compra = data.get('id_compra')
+#
+#     if not id_compra:
+#         return jsonify({'erro': 'id_compra é obrigatório'}), 400
+#
+#     compra = Compra.query.get(id_compra)
+#
+#     if not compra:
+#         return jsonify({'erro': 'Compra não encontrada'}), 404
+#
+#     if compra.situacao_pagamento != 'pendente':
+#         return jsonify({
+#             'erro': 'Compra não está pendente',
+#             'status_atual': compra.situacao_pagamento
+#         }), 400
+#
+#     try:
+#         status_anterior = compra.situacao_pagamento
+#         compra.situacao_pagamento = 'aprovado'
+#         compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
+#         db.session.add(compra)
+#
+#         for item in compra.itens:
+#             db.session.add(CompraProcessada(
+#                 id_compra=compra.id,
+#                 id_cliente=compra.id_cliente,
+#                 descricao=item.descricao,
+#                 quantidade=item.quantidade,
+#                 valor_total=item.valor_total
+#             ))
+#
+#         cliente = Cliente.query.get(compra.id_cliente)
+#
+#         endereco_formatado = "Endereço não encontrado"
+#         if compra.id_endereco:
+#             end_obj = Endereco.query.get(compra.id_endereco)
+#             if end_obj:
+#                 endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+#                 if end_obj.complemento:
+#                     endereco_formatado += f" - {end_obj.complemento}"
+#                 endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
+#
+#         nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
+#
+#         db.session.add(Recibo(
+#             id_compra=compra.id,
+#             id_cliente=compra.id_cliente,
+#             valor_total=round(compra.valor_total(), 2),
+#             stripe_charge_id='TESTE',
+#             status_pagamento='approved',
+#             cpf_cnpj=cliente.cpfCnpj if cliente else None,
+#             nome_cliente=nome_completo,
+#             endereco_cliente=endereco_formatado,
+#             email_cliente=cliente.email if cliente else None,
+#         ))
+#
+#         db.session.commit()
+#
+#         return jsonify({
+#             'mensagem': 'Pagamento simulado com sucesso (TESTE)',
+#             'id_compra': compra.id,
+#             'status_anterior': status_anterior,
+#             'novo_status': 'aprovado'
+#         }), 200
+#
+#     except Exception as e:
+#         db.session.rollback()
+#         return jsonify({
+#             'erro': 'Erro ao simular pagamento',
+#             'detalhe': str(e)
+#         }), 500
 
 
 @app.route('/login/google', methods=['POST'])
