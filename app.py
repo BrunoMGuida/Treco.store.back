@@ -13,7 +13,6 @@ from flask import Flask, send_from_directory
 from flasgger import Swagger, swag_from
 from datetime import timezone
 from io import BytesIO
-
 from flask import request, current_app
 from reportlab.graphics.barcode import code128
 from sqlalchemy import func, desc
@@ -34,7 +33,10 @@ from google.oauth2 import id_token
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
+
 from extensions import db,token_requerido,gerar_token
+from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
+    ProdutoImagem, Categoria, Comentario, Estorno
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -54,6 +56,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 app = Flask(__name__)
 CORS(app)
 app.register_blueprint(cupons_bp)
+
 database_url = os.getenv('DATABASE_URL')
 
 if database_url and database_url.startswith("postgres://"):
@@ -61,7 +64,10 @@ if database_url and database_url.startswith("postgres://"):
 
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
 db.init_app(app)
+with app.app_context():
+    db.create_all()
 
 saopaulo_tz = pytz.timezone("America/Sao_Paulo")
 swagger = Swagger(app)
@@ -156,184 +162,6 @@ def serve_react(path):
     else:
         return send_from_directory(app.static_folder, 'index.html')
 
-
-class Produto(db.Model):
-    __tablename__ = 'produtos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    descricao = db.Column(db.String(255))
-    quantidade = db.Column(db.Integer, nullable=False, default=0)
-    preco_unitario = db.Column(db.Float, nullable=False)
-    imagem = db.Column(db.String(255))
-    id_categoria = db.Column(db.Integer, db.ForeignKey('categorias.id'), nullable=False)
-    categoria = db.relationship('Categoria', backref='produtos')
-    especificacoes = db.Column(db.JSON, nullable=True)
-    imagens_galeria = db.relationship('ProdutoImagem', backref='produto', cascade='all, delete-orphan')
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "nome": self.nome,
-            "descricao": self.descricao,
-            "quantidade": self.quantidade,
-            "preco_unitario": self.preco_unitario,
-            "imagem": self.imagem,
-            "id_categoria": self.id_categoria,
-            "especificacoes": self.especificacoes,
-            "galeria": [img.caminho for img in self.imagens_galeria]
-        }
-
-class ProdutoImagem(db.Model):
-    __tablename__ = 'produto_imagens'
-
-    id = db.Column(db.Integer, primary_key=True)
-    caminho = db.Column(db.String(255), nullable=False)
-    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
-
-class Comentario(db.Model):
-    __tablename__ = 'comentarios'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    mensagem = db.Column(db.Text, nullable=False)  # Se nullable=False, certifique-se de passar "" se for só arquivo
-    autor = db.Column(db.String(120), nullable=False)
-    # Ajuste o timezone conforme necessidade do servidor
-    data_criacao = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    anexo = db.Column(db.String(255), nullable=True)  # Aumentei para 255 por segurança
-    lida = db.Column(db.Boolean, default=False)
-
-class Cliente(db.Model):
-    __tablename__ = 'cliente'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    sobrenome = db.Column(db.String(100), nullable=False)
-    telefone = db.Column(db.String(20), nullable=False)
-    email = db.Column(db.String(100), nullable=False, unique=True)
-    cpfCnpj = db.Column(db.String(14), nullable=False, unique=True)
-    senha = db.Column(db.String(128), nullable=False)
-    twofa_secret = db.Column(db.String(64), nullable=True)
-    twofa_ativo = db.Column(db.Boolean, default=False)
-
-
-class Endereco(db.Model):
-    __tablename__ = 'enderecos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
-    apelido = db.Column(db.String(50), nullable=False)
-    rua = db.Column(db.String(200), nullable=False)
-    cep = db.Column(db.String(8), nullable=False)
-    numero = db.Column(db.String(20), nullable=False)
-    complemento = db.Column(db.String(100), nullable=True)
-    cidade = db.Column(db.String(100), nullable=False)
-    estado = db.Column(db.String(50), nullable=False)
-    destinatario = db.Column(db.String(100), nullable=True)
-
-    cliente = db.relationship('Cliente', backref=db.backref('enderecos', lazy=True))
-
-class Compra(db.Model):
-    id = db.Column(db.Integer, primary_key=True, default=gerar_id_unico)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    id_endereco = db.Column(db.Integer, db.ForeignKey('enderecos.id'), nullable=False)
-    email = db.Column(db.String(120), nullable=False)
-    situacao_pagamento = db.Column(db.String(50), nullable=False, default='pendente')
-    mercadopago_payment_id = db.Column(db.String(100), nullable=True)
-    ref = db.Column(db.String(6), unique=True, nullable=False)
-    itens = db.relationship('ItemCompra', backref='compra', cascade="all, delete-orphan")
-    created_at = db.Column(db.DateTime, default=lambda: __import__("datetime").datetime.now(
-        __import__("zoneinfo").ZoneInfo("America/Sao_Paulo")))
-
-    def valor_total(self):
-        return sum(item.quantidade * item.valor_unitario for item in self.itens)
-
-
-def gerar_ref_unico():
-    while True:
-        ref_aleatorio = str(random.randint(100000, 999999))
-        # Verifica se já existe no banco
-        existe = Compra.query.filter_by(ref=ref_aleatorio).first()
-        if not existe:
-            return ref_aleatorio
-
-class ItemCompra(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
-    descricao = db.Column(db.String(255), nullable=False)
-    quantidade = db.Column(db.Integer, nullable=False)
-    valor_unitario = db.Column(db.Float, nullable=False)
-    valor_total = db.Column(db.Float, nullable=False)
-    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
-
-
-class CompraProcessada(db.Model):
-    __tablename__ = 'compra_processada'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    id_compra = db.Column(db.Integer, nullable=False)
-
-    descricao = db.Column(db.String(255), nullable=False)
-    quantidade = db.Column(db.Integer, nullable=False)
-    valor_total = db.Column(db.Numeric(10, 2), nullable=False)
-
-    rastreamento = db.Column(db.String(100), nullable=True)
-    prazo_entrega = db.Column(db.String(50), nullable=True)
-
-    created_at = db.Column(db.DateTime, server_default=db.func.now())
-    updated_at = db.Column(db.DateTime, onupdate=db.func.now())
-
-
-class Recibo(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    data_emissao = db.Column(db.DateTime, default=datetime.utcnow)
-    valor_total = db.Column(db.Float, nullable=False)
-    stripe_charge_id = db.Column(db.String(100), nullable=False)
-    status_pagamento = db.Column(db.String(50), nullable=False)
-    cpf_cnpj = db.Column(db.String(20), nullable=True)
-    nome_cliente = db.Column(db.String(100), nullable=True)
-    endereco_cliente = db.Column(db.String(200), nullable=True)
-    email_cliente = db.Column(db.String(100), nullable=True)
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "id_compra": self.id_compra,
-            "id_cliente": self.id_cliente,
-            "data_emissao": self.data_emissao.isoformat(),
-            "valor_total": self.valor_total,
-            "stripe_charge_id": self.stripe_charge_id,
-            "status_pagamento": self.status_pagamento,
-            "cpf_cnpj": self.cpf_cnpj,
-            "nome_cliente": self.nome_cliente,
-            "endereco_cliente": self.endereco_cliente,
-            "email_cliente": self.email_cliente,
-        }
-
-
-class Categoria(db.Model):
-    __tablename__ = 'categorias'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    descricao = db.Column(db.String(255), nullable=True)
-    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-    updated_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-
-class Estorno(db.Model):
-    __tablename__ = 'estornos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    status = db.Column(db.String(50), nullable=False)
-    descricao = db.Column(db.String(255), nullable=True)
-    data = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-
-with app.app_context():
-    db.create_all()
 
 def validar_turnstile(token, ip_usuario):
     if not CF_SECRET_KEY: return True
@@ -807,7 +635,7 @@ def gerar_2fa():
         return jsonify({'erro': 'Cliente já cadastrado'}), 400
 
     secret = pyotp.random_base32()
-    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.com")
+    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.Store")
 
     qr = qrcode.make(otp_uri)
     buffered = BytesIO()
