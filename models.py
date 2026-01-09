@@ -33,7 +33,19 @@ class Produto(db.Model):
     especificacoes = db.Column(db.JSON, nullable=True)
     imagens_galeria = db.relationship('ProdutoImagem', backref='produto', cascade='all, delete-orphan')
 
-    def to_dict(self):
+    def to_dict_short(self):
+        """Usado para listagens (Rápido e Leve)"""
+        return {
+            "id": self.id,
+            "nome": self.nome,
+            "preco": self.preco_unitario,
+            "imagem": self.imagem,
+            "estoque": self.quantidade
+            # Removemos descrição longa, especificações e galeria
+        }
+
+    def to_dict_full(self):
+        """Usado para a página de detalhes do produto (Completo)"""
         return {
             "id": self.id,
             "nome": self.nome,
@@ -43,6 +55,7 @@ class Produto(db.Model):
             "imagem": self.imagem,
             "id_categoria": self.id_categoria,
             "especificacoes": self.especificacoes,
+            # Aqui sim carregamos a galeria, pois é um produto só
             "galeria": [img.caminho for img in self.imagens_galeria]
         }
 

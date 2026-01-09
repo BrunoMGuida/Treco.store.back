@@ -33,7 +33,7 @@ from google.oauth2 import id_token
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
-
+from concurrent.futures import ThreadPoolExecutor
 from extensions import db,token_requerido,gerar_token
 from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
     ProdutoImagem, Categoria, Comentario, Estorno
@@ -2119,39 +2119,49 @@ def cadastrar_produto_com_imagem(client_id):
 
     return jsonify({'mensagem': 'Produto cadastrado com sucesso', 'produto': novo_produto.to_dict()}), 201
 
+
 @app.route('/estoque/produtos', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Listar todos os produtos',
-    'description': 'Retorna uma lista de todos os produtos cadastrados no estoque, incluindo especificações técnicas.',
+    'summary': 'Listar produtos paginados',
+    'parameters': [
+        {
+            'name': 'page',
+            'in': 'query',
+            'type': 'integer',
+            'default': 1,
+            'description': 'Número da página'
+        },
+        {
+            'name': 'per_page',
+            'in': 'query',
+            'type': 'integer',
+            'default': 20,
+            'description': 'Itens por página'
+        }
+    ],
     'responses': {
         200: {
-            'description': 'Lista de produtos',
+            'description': 'Lista de produtos paginada',
             'schema': {
-                'type': 'array',
-                'items': {
-                    'type': 'object',
-                    'properties': {
-                        'id': {'type': 'integer'},
-                        'nome': {'type': 'string'},
-                        'descricao': {'type': 'string'},
-                        'quantidade': {'type': 'integer'},
-                        'preco_unitario': {'type': 'number', 'format': 'float'},
-                        'imagem': {'type': 'string'},
-                        'id_categoria': {'type': 'integer'},
-                        'especificacoes': {
-                            'type': 'object',
-                            'description': 'Objeto JSON com variações (tamanho, cor, voltagem, etc)'
-                        }
-                    }
+                'type': 'object',
+                'properties': {
+                    'produtos': {'type': 'array', 'items': {'type': 'object'}}, # Simplificado para visualização
+                    'total': {'type': 'integer'},
+                    'pages': {'type': 'integer'},
+                    'current_page': {'type': 'integer'}
                 }
             }
         }
     }
 })
 def listar_produtos():
-    produtos = Produto.query.all()
-    return jsonify([p.to_dict() for p in produtos])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 20, type=int)
+
+    pagination = Produto.query.paginate(page=page, per_page=per_page, error_out=False)
+
+    return jsonify([p.to_dict_short() for p in pagination.items])
 
 
 @app.route('/enderecos', methods=['POST'])
@@ -2415,7 +2425,7 @@ def deletar_endereco(cliente_id, id):
 })
 def consultar_produto(produto_id):
     produto = Produto.query.get_or_404(produto_id)
-    return jsonify(produto.to_dict())
+    return jsonify(produto.to_dict_full())
 
 
 @app.route('/estoque/produtos/<int:produto_id>', methods=['PUT'])
@@ -2477,42 +2487,46 @@ def consultar_produto(produto_id):
     }
 })
 def atualizar_produto(client_id, produto_id):
+    # 1. Verificação de Permissão (Mantida)
     if int(client_id) != 1:
         return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
 
     produto = Produto.query.get_or_404(produto_id)
 
+    # 2. Atualização da Capa (Mantida, pois é só um arquivo)
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
-
             nova_url_capa = upload_supabase(nova_capa, folder="produtos")
-
             if nova_url_capa:
-
                 produto.imagem = nova_url_capa
             else:
-                return jsonify({'erro': 'Falha ao enviar nova capa para o Supabase'}), 500
+                return jsonify({'erro': 'Falha ao enviar capa'}), 500
         else:
-            return jsonify({'erro': 'Tipo de arquivo não permitido para capa'}), 400
+            return jsonify({'erro': 'Arquivo inválido para capa'}), 400
 
-    if request.form.get('nome'): produto.nome = request.form.get('nome')
-    if request.form.get('descricao'): produto.descricao = request.form.get('descricao')
+    # 3. Atualização de Campos Simples (Mais limpo)
+    # Usamos um dicionário para mapear campos e tipos para evitar repetição
+    campos = {
+        'nome': (str, 'nome'),
+        'descricao': (str, 'descricao'),
+        'quantidade': (int, 'quantidade'),
+        'preco_unitario': (float, 'preco_unitario'),
+        'id_categoria': (int, 'id_categoria')
+    }
 
     try:
-        if request.form.get('quantidade'):
-            produto.quantidade = int(request.form.get('quantidade'))
-        if request.form.get('preco_unitario'):
-            produto.preco_unitario = float(request.form.get('preco_unitario'))
-        if request.form.get('id_categoria'):
-            cat_id = int(request.form.get('id_categoria'))
-            if Categoria.query.get(cat_id):
-                produto.id_categoria = cat_id
-            else:
-                return jsonify({'erro': 'Categoria inválida'}), 404
+        for campo_form, (tipo, campo_model) in campos.items():
+            valor = request.form.get(campo_form)
+            if valor:
+                if campo_form == 'id_categoria':
+                    if not Categoria.query.get(int(valor)):
+                        return jsonify({'erro': 'Categoria inválida'}), 404
+                setattr(produto, campo_model, tipo(valor))
     except ValueError:
         return jsonify({'erro': 'Erro de formatação nos campos numéricos'}), 400
 
+    # 4. Atualização de JSON (Especificações)
     especificacoes_str = request.form.get('especificacoes')
     if especificacoes_str:
         try:
@@ -2520,48 +2534,54 @@ def atualizar_produto(client_id, produto_id):
         except json.JSONDecodeError:
             return jsonify({'erro': 'JSON de especificações inválido'}), 400
 
-
+    # ==============================================================================
+    # OTIMIZAÇÃO 1: Upload Paralelo da Galeria
+    # ==============================================================================
     novas_imagens_galeria = request.files.getlist('galeria')
+
     if novas_imagens_galeria:
-        for img in novas_imagens_galeria:
+        # Função auxiliar para ser executada em thread
+        def processar_upload(img):
             if img.filename and allowed_file(img.filename):
+                url = upload_supabase(img, folder="galeria")
+                return url if url else None
+            return None
 
-                url_galeria = upload_supabase(img, folder="galeria")
+        # Executa uploads simultâneos (máximo 5 por vez para não estourar conexões)
+        urls_para_salvar = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            resultados = list(executor.map(processar_upload, novas_imagens_galeria))
 
-                if url_galeria:
-                    nova_img_bd = ProdutoImagem(
-                        caminho=url_galeria,
-                        produto=produto
-                    )
-                    db.session.add(nova_img_bd)
-                else:
-                    print(f"Erro ao enviar imagem da galeria: {img.filename}")
+        # Adiciona ao banco apenas o que deu certo
+        for url in resultados:
+            if url:
+                db.session.add(ProdutoImagem(caminho=url, produto=produto))
 
-
+    # ==============================================================================
+    # OTIMIZAÇÃO 2: Bulk Delete (Remover Imagens em Lote)
+    # ==============================================================================
     imagens_remover_str = request.form.get('imagens_remover')
     if imagens_remover_str:
         try:
             ids_para_deletar = json.loads(imagens_remover_str)
-            if isinstance(ids_para_deletar, list):
-
-                imagens_db = ProdutoImagem.query.filter(
+            if isinstance(ids_para_deletar, list) and ids_para_deletar:
+                # Deleta direto no banco sem carregar objetos para a memória (Performance)
+                ProdutoImagem.query.filter(
                     ProdutoImagem.id.in_(ids_para_deletar),
                     ProdutoImagem.id_produto == produto.id
-                ).all()
-
-                for img_db in imagens_db:
-                    db.session.delete(img_db)
+                ).delete(synchronize_session=False)
 
         except json.JSONDecodeError:
-            return jsonify({'erro': 'Formato inválido em imagens_remover. Use uma lista JSON de IDs.'}), 400
+            return jsonify({'erro': 'Formato inválido em imagens_remover.'}), 400
 
+    # 6. Commit Final
     try:
         db.session.commit()
+        # Retorna o dicionário completo (use o to_dict_full que criamos antes)
+        return jsonify(produto.to_dict_full()), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({'erro': 'Erro ao atualizar produto', 'detalhes': str(e)}), 500
-
-    return jsonify(produto.to_dict()), 200
 
 
 def get_bucket_path(url):
