@@ -2,11 +2,14 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import uuid
 import pyotp
 import qrcode
 import time
 import base64
+
+import requests
 from flask_cors import CORS
 import bcrypt
 from flask import Flask, send_from_directory
@@ -937,51 +940,38 @@ def atualizar_cliente(usuario_logado_id, id):
         return jsonify({'erro': 'Erro ao salvar no banco', 'detalhes': str(e)}), 500
 
 
+def enviar_compra_discord(compra):
+    try:
+        payload = {
+            "content": (
+                f"🛒 **Nova compra realizada!**\n\n"
+                f"👤 Cliente: **{compra['cliente']}**\n"
+                f"🆔 Pedido: `{compra['pedido_id']}`\n"
+                f"💰 Valor: **R$ {compra['valor']:.2f}**\n"
+                f"📦 Itens: {compra['produto']}"
+            )
+        }
+
+        # URL do seu Webhook (Recomendo mover para config.json ou .env por segurança)
+        webhook_url = 'https://discord.com/api/webhooks/1458987024370635027/MJUxLlza28Bsxh_npG_oFgfBNT1GOZUhZ6NFZv4I7KabGEMv5a2E89KtdYKtEh_dpnbm'
+
+        response = requests.post(webhook_url, json=payload, timeout=3)
+
+        if response.status_code not in (200, 204):
+            print(f"[Webhook Discord] Erro {response.status_code}: {response.text}")
+
+    except Exception as e:
+        print(f"[Webhook Discord] Erro ao enviar: {e}")
+
+
+# --- Sua Rota Atualizada ---
 @app.route('/compras', methods=['POST'])
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
     'summary': 'Cadastrar compra (Modelo Enxuto)',
-    'description': 'Registra compra. Frete e Descontos são salvos como itens na lista.',
-    'parameters': [
-        {
-            'name': 'Authorization',
-            'in': 'header',
-            'required': True,
-            'description': 'Bearer <token>'
-        },
-        {
-            'name': 'body',
-            'in': 'body',
-            'required': True,
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'id_endereco': {'type': 'integer'},
-                    'cupom': {'type': 'string'},
-                    'valor_frete': {'type': 'number'},
-                    'tipo_frete': {'type': 'string'},
-                    'itens': {
-                        'type': 'array',
-                        'items': {
-                            'type': 'object',
-                            'properties': {
-                                'id_produto': {'type': 'integer'},
-                                'quantidade': {'type': 'integer'},
-                                'opcoes': {'type': 'object'}
-                            }
-                        }
-                    }
-                },
-                'required': ['id_endereco', 'itens']
-            }
-        }
-    ],
-    'responses': {
-        201: {'description': 'Compra criada'},
-        400: {'description': 'Erro de validação'},
-        403: {'description': 'Erro de autenticação'}
-    }
+    'description': 'Registra compra e notifica no Discord.',
+    # ... (mantenha sua documentação swagger aqui) ...
 })
 def cadastrar_compra(cliente_id_token):
     dados = request.json or {}
@@ -997,18 +987,16 @@ def cadastrar_compra(cliente_id_token):
     if not id_endereco or not itens:
         return jsonify({'erro': 'Dados inválidos.'}), 400
 
-    # Busca cliente para pegar o E-mail (Obrigatório no Model Compra)
     cliente = Cliente.query.get(id_cliente)
     if not cliente:
         return jsonify({'erro': 'Cliente não encontrado.'}), 404
 
-    # Busca endereço
     endereco = Endereco.query.filter_by(id=id_endereco, cliente_id=id_cliente).first()
     if not endereco:
         return jsonify({'erro': 'Endereço inválido.'}), 404
 
     try:
-        # --- ETAPA 1: Preparação (Sem salvar nada ainda) ---
+        # --- ETAPA 1: Preparação ---
         lista_para_inserir = []
         total_produtos_bruto = 0.0
 
@@ -1024,7 +1012,6 @@ def cadastrar_compra(cliente_id_token):
             if not produto:
                 return jsonify({'erro': f'Produto {id_prod} não encontrado'}), 400
 
-            # Formata descrição: "Camisa - Cor: Azul"
             descricao_final = produto.nome
             if opcoes:
                 txt = " - ".join([f"{k}: {v}" for k, v in opcoes.items()])
@@ -1034,8 +1021,6 @@ def cadastrar_compra(cliente_id_token):
             total_produtos_bruto += (preco_item * qtd)
 
             lista_para_inserir.append({
-                'tipo': 'produto',
-                'produto_obj': produto,  # Objeto para baixar estoque depois
                 'id_produto': id_prod,
                 'descricao': descricao_final,
                 'quantidade': qtd,
@@ -1051,22 +1036,19 @@ def cadastrar_compra(cliente_id_token):
                 CupomService.validar_regras(cupom_obj, id_cliente)
                 valor_desconto = CupomService.calcular_desconto(cupom_obj, total_produtos_bruto)
 
-        # --- ETAPA 3: Persistência (Transação) ---
-
-        # A. Cria a Compra (Apenas os campos que existem no Model)
+        # --- ETAPA 3: Persistência ---
         compra = Compra(
             id_cliente=id_cliente,
             id_endereco=id_endereco,
-            email=cliente.email,  # Campo obrigatório do model
+            email=cliente.email,
             situacao_pagamento='pendente',
             ref=gerar_ref_unico()
         )
         db.session.add(compra)
-        db.session.flush()  # Gera o compra.id
+        db.session.flush()
 
-        # B. Insere Produtos e Baixa Estoque
+        # Insere Produtos
         for item in lista_para_inserir:
-            # Baixa Estoque Atômica
             afetados = db.session.query(Produto).filter(
                 Produto.id == item['id_produto'],
                 Produto.quantidade >= item['quantidade']
@@ -1078,7 +1060,6 @@ def cadastrar_compra(cliente_id_token):
             if afetados == 0:
                 raise ValueError(f"Estoque insuficiente para {item['descricao']}")
 
-            # Insere ItemCompra
             db.session.add(ItemCompra(
                 id_compra=compra.id,
                 id_produto=item['id_produto'],
@@ -1088,32 +1069,59 @@ def cadastrar_compra(cliente_id_token):
                 valor_total=item['valor_total']
             ))
 
-        # C. Insere Frete como Item (Se houver)
+        # Insere Frete
         if valor_frete > 0:
             db.session.add(ItemCompra(
                 id_compra=compra.id,
-                id_produto=None,  # Frete não tem ID de produto
+                id_produto=None,
                 descricao=f'Frete ({tipo_frete})',
                 quantidade=1,
                 valor_unitario=valor_frete,
                 valor_total=valor_frete
             ))
 
-        # D. Insere Desconto como Item Negativo (Se houver)
+        # Insere Desconto
         if valor_desconto > 0:
             db.session.add(ItemCompra(
                 id_compra=compra.id,
-                id_produto=None,  # Desconto não tem ID de produto
+                id_produto=None,
                 descricao=f'Desconto Cupom: {codigo_cupom}',
                 quantidade=1,
-                valor_unitario=-valor_desconto,  # Negativo!
-                valor_total=-valor_desconto  # Negativo!
+                valor_unitario=-valor_desconto,
+                valor_total=-valor_desconto
             ))
-
-            # Queima o cupom
             CupomService.consumir_cupom_interno(codigo_cupom, id_cliente, compra.id)
 
         db.session.commit()
+
+        # ==================================================================
+        # INTEGRAÇÃO DISCORD (Pós-Commit)
+        # ==================================================================
+        try:
+            # 1. Calcular valor final real para notificação
+            valor_final_real = total_produtos_bruto + valor_frete - valor_desconto
+
+            # 2. Formatar lista de produtos para string (Ex: "2x Camisa, 1x Boné")
+            lista_nomes = [f"{i['quantidade']}x {i['descricao']}" for i in lista_para_inserir]
+            produtos_str = "\n".join(lista_nomes)  # Quebra de linha fica bonito no Discord
+
+            # 3. Montar dados
+            dados_notificacao = {
+                "cliente": f"{cliente.nome} {cliente.sobrenome}",  # Ajuste conforme seu model Cliente
+                "pedido_id": compra.id,
+                "valor": valor_final_real,
+                "produto": produtos_str
+            }
+
+            # 4. Enviar em thread separada (não trava o retorno pro usuário)
+            threading.Thread(
+                target=enviar_compra_discord,
+                args=(dados_notificacao,)
+            ).start()
+
+        except Exception as e_discord:
+            print(f"Erro ao preparar notificação Discord: {e_discord}")
+
         return jsonify({'id_compra': compra.id, 'msg': 'Compra realizada com sucesso'}), 201
 
     except ValueError as ve:
@@ -2123,45 +2131,33 @@ def cadastrar_produto_com_imagem(client_id):
 @app.route('/estoque/produtos', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Listar produtos paginados',
-    'parameters': [
-        {
-            'name': 'page',
-            'in': 'query',
-            'type': 'integer',
-            'default': 1,
-            'description': 'Número da página'
-        },
-        {
-            'name': 'per_page',
-            'in': 'query',
-            'type': 'integer',
-            'default': 20,
-            'description': 'Itens por página'
-        }
-    ],
+    'summary': 'Listar todos os produtos (Sem paginação)',
+    'description': 'Retorna uma lista completa de todos os produtos cadastrados. Cuidado: pode ser lento se houver muitos registros.',
     'responses': {
         200: {
-            'description': 'Lista de produtos paginada',
+            'description': 'Lista completa de produtos',
             'schema': {
-                'type': 'object',
-                'properties': {
-                    'produtos': {'type': 'array', 'items': {'type': 'object'}}, # Simplificado para visualização
-                    'total': {'type': 'integer'},
-                    'pages': {'type': 'integer'},
-                    'current_page': {'type': 'integer'}
+                'type': 'array',  # Agora é um Array direto
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id': {'type': 'integer'},
+                        'nome': {'type': 'string'},
+                        'preco': {'type': 'number'},
+                        'imagem': {'type': 'string'},
+                        'estoque': {'type': 'integer'}
+                    }
                 }
             }
         }
     }
 })
 def listar_produtos():
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
+    # Busca TODOS os registros do banco de uma vez
+    produtos = Produto.query.all()
 
-    pagination = Produto.query.paginate(page=page, per_page=per_page, error_out=False)
-
-    return jsonify([p.to_dict_short() for p in pagination.items])
+    # Retorna a lista serializada usando a versão leve (short) para não travar o banco
+    return jsonify([p.to_dict_short() for p in produtos])
 
 
 @app.route('/enderecos', methods=['POST'])
@@ -4454,9 +4450,8 @@ def obter_produtos_mais_vendidos():
             produto = Produto.query.get(item.id_produto)
 
             if produto:
-                # Opcional: Você pode adicionar o 'total_vendido' ao dict se quiser mostrar na tela
-                # mas aqui estou seguindo estritamente seu schema solicitado.
-                produto_dict = produto.to_dict()
+
+                produto_dict = produto.to_dict_short()
                 lista_produtos.append(produto_dict)
 
         return jsonify(lista_produtos), 200
