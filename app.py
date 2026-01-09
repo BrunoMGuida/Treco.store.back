@@ -2906,7 +2906,7 @@ def listar_produtos_por_categoria(id_categoria):
         all()
 
     # Formata a resposta
-    produtos_json = [produto.to_dict() for produto in produtos]
+    produtos_json = [produto.to_dict_short() for produto in produtos]
 
     return jsonify({
         'produtos': produtos_json,
