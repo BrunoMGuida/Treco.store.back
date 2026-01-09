@@ -1,7 +1,8 @@
+import hashlib
+import hmac
 import json
 import os
 import uuid
-from functools import wraps
 import pyotp
 import qrcode
 import time
@@ -9,12 +10,9 @@ import base64
 from flask_cors import CORS
 import bcrypt
 from flask import Flask, send_from_directory
-from flask_sqlalchemy import SQLAlchemy
 from flasgger import Swagger, swag_from
 from datetime import timezone
 from io import BytesIO
-import jwt
-from datetime import timedelta
 from flask import request, current_app
 from reportlab.graphics.barcode import code128
 from sqlalchemy import func, desc
@@ -32,22 +30,32 @@ from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
 from datetime import datetime
 from google.oauth2 import id_token
-from google.auth.transport import requests
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
+from supabase import create_client, Client
+from concurrent.futures import ThreadPoolExecutor
+from extensions import db,token_requerido,gerar_token
+from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
+    ProdutoImagem, Categoria, Comentario, Estorno
+from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
 
 access_token = os.getenv("TOKEN_ML")
-SECRET_KEY = os.getenv("SECRET_JWT")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 CF_SECRET_KEY = os.getenv('CF_SECRET_KEY')
 CF_TOGGLE = os.getenv('CF_TOGGLE') == 'True'
+MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET")
 
 sdk = mercadopago.SDK(access_token)
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 app = Flask(__name__)
 CORS(app)
+app.register_blueprint(cupons_bp)
 
 database_url = os.getenv('DATABASE_URL')
 
@@ -57,7 +65,10 @@ if database_url and database_url.startswith("postgres://"):
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
-db = SQLAlchemy(app)
+db.init_app(app)
+with app.app_context():
+    db.create_all()
+
 saopaulo_tz = pytz.timezone("America/Sao_Paulo")
 swagger = Swagger(app)
 
@@ -90,24 +101,41 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
 
 UPLOAD_FOLDER = os.path.join(os.getcwd(), 'static', 'uploads')
 
-def gerar_token(user_id):
-    payload = {
-        'sub': str(user_id),
-        'exp': datetime.utcnow() + timedelta(minutes=120)
-    }
-    token = jwt.encode(payload, SECRET_KEY, algorithm='HS256')
-    return token
 
 
-def verificar_token(token):
+
+def upload_supabase(file, folder="produtos"):
+    """
+    Envia arquivo para o Supabase e retorna a URL pública.
+    """
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
-        return payload['sub']
-    except jwt.ExpiredSignatureError:
+        # Gera um nome único para evitar sobrescrita
+        filename = secure_filename(file.filename)
+        file_ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'jpg'
+        unique_name = f"{folder}/{uuid.uuid4()}.{file_ext}"
+
+        # Lê os bytes do arquivo
+        file_content = file.read()
+
+        # Upload para o Supabase
+        res = supabase.storage.from_(SUPABASE_BUCKET).upload(
+            path=unique_name,
+            file=file_content,
+            file_options={"content-type": file.content_type}
+        )
+
+        # Obter URL Pública
+        public_url = supabase.storage.from_(SUPABASE_BUCKET).get_public_url(unique_name)
+
+        # Resetar o ponteiro do arquivo caso precise ser lido novamente (boa prática)
+        file.seek(0)
+
+        return public_url
+    except Exception as e:
+        print(f"Erro no upload Supabase: {e}")
         return None
-    except jwt.InvalidTokenError as e:
-        print(f"Token inválido: {e}")
-        return None
+
+
 
 def gerar_id_unico():
     while True:
@@ -133,205 +161,6 @@ def serve_react(path):
         return send_from_directory(app.static_folder, path)
     else:
         return send_from_directory(app.static_folder, 'index.html')
-
-
-class Produto(db.Model):
-    __tablename__ = 'produtos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    descricao = db.Column(db.String(255))
-    quantidade = db.Column(db.Integer, nullable=False, default=0)
-    preco_unitario = db.Column(db.Float, nullable=False)
-    imagem = db.Column(db.String(255))
-    id_categoria = db.Column(db.Integer, db.ForeignKey('categorias.id'), nullable=False)
-    categoria = db.relationship('Categoria', backref='produtos')
-    especificacoes = db.Column(db.JSON, nullable=True)
-    imagens_galeria = db.relationship('ProdutoImagem', backref='produto', cascade='all, delete-orphan')
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "nome": self.nome,
-            "descricao": self.descricao,
-            "quantidade": self.quantidade,
-            "preco_unitario": self.preco_unitario,
-            "imagem": self.imagem,
-            "id_categoria": self.id_categoria,
-            "especificacoes": self.especificacoes,
-            "galeria": [img.caminho for img in self.imagens_galeria]
-        }
-
-class ProdutoImagem(db.Model):
-    __tablename__ = 'produto_imagens'
-
-    id = db.Column(db.Integer, primary_key=True)
-    caminho = db.Column(db.String(255), nullable=False)
-    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
-
-class Comentario(db.Model):
-    __tablename__ = 'comentarios'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    mensagem = db.Column(db.Text, nullable=False)  # Se nullable=False, certifique-se de passar "" se for só arquivo
-    autor = db.Column(db.String(120), nullable=False)
-    # Ajuste o timezone conforme necessidade do servidor
-    data_criacao = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    anexo = db.Column(db.String(255), nullable=True)  # Aumentei para 255 por segurança
-    lida = db.Column(db.Boolean, default=False)
-
-class Cliente(db.Model):
-    __tablename__ = 'cliente'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    sobrenome = db.Column(db.String(100), nullable=False)
-    telefone = db.Column(db.String(20), nullable=False)
-    email = db.Column(db.String(100), nullable=False, unique=True)
-    cpfCnpj = db.Column(db.String(14), nullable=False, unique=True)
-    senha = db.Column(db.String(128), nullable=False)
-    twofa_secret = db.Column(db.String(64), nullable=True)
-    twofa_ativo = db.Column(db.Boolean, default=False)
-
-
-class Endereco(db.Model):
-    __tablename__ = 'enderecos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
-    apelido = db.Column(db.String(50), nullable=False)
-    rua = db.Column(db.String(200), nullable=False)
-    cep = db.Column(db.String(8), nullable=False)
-    numero = db.Column(db.String(20), nullable=False)
-    complemento = db.Column(db.String(100), nullable=True)
-    cidade = db.Column(db.String(100), nullable=False)
-    estado = db.Column(db.String(50), nullable=False)
-    destinatario = db.Column(db.String(100), nullable=True)
-
-    cliente = db.relationship('Cliente', backref=db.backref('enderecos', lazy=True))
-
-class Compra(db.Model):
-    id = db.Column(db.Integer, primary_key=True, default=gerar_id_unico)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    id_endereco = db.Column(db.Integer, db.ForeignKey('enderecos.id'), nullable=False)
-    email = db.Column(db.String(120), nullable=False)
-    situacao_pagamento = db.Column(db.String(50), nullable=False, default='pendente')
-    mercadopago_payment_id = db.Column(db.String(100), nullable=True)
-    ref = db.Column(db.String(6), unique=True, nullable=False)
-    itens = db.relationship('ItemCompra', backref='compra', cascade="all, delete-orphan")
-    created_at = db.Column(db.DateTime, default=lambda: __import__("datetime").datetime.now(
-        __import__("zoneinfo").ZoneInfo("America/Sao_Paulo")))
-
-    def valor_total(self):
-        return sum(item.quantidade * item.valor_unitario for item in self.itens)
-
-
-def gerar_ref_unico():
-    while True:
-        ref_aleatorio = str(random.randint(100000, 999999))
-        # Verifica se já existe no banco
-        existe = Compra.query.filter_by(ref=ref_aleatorio).first()
-        if not existe:
-            return ref_aleatorio
-
-class ItemCompra(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
-    descricao = db.Column(db.String(255), nullable=False)
-    quantidade = db.Column(db.Integer, nullable=False)
-    valor_unitario = db.Column(db.Float, nullable=False)
-    valor_total = db.Column(db.Float, nullable=False)
-    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
-
-
-class CompraProcessada(db.Model):
-    __tablename__ = 'compra_processada'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    id_compra = db.Column(db.Integer, nullable=False)
-
-    descricao = db.Column(db.String(255), nullable=False)
-    quantidade = db.Column(db.Integer, nullable=False)
-    valor_total = db.Column(db.Numeric(10, 2), nullable=False)
-
-    rastreamento = db.Column(db.String(100), nullable=True)
-    prazo_entrega = db.Column(db.String(50), nullable=True)
-
-    created_at = db.Column(db.DateTime, server_default=db.func.now())
-    updated_at = db.Column(db.DateTime, onupdate=db.func.now())
-
-
-class Recibo(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    id_cliente = db.Column(db.Integer, nullable=False)
-    data_emissao = db.Column(db.DateTime, default=datetime.utcnow)
-    valor_total = db.Column(db.Float, nullable=False)
-    stripe_charge_id = db.Column(db.String(100), nullable=False)
-    status_pagamento = db.Column(db.String(50), nullable=False)
-    cpf_cnpj = db.Column(db.String(20), nullable=True)
-    nome_cliente = db.Column(db.String(100), nullable=True)
-    endereco_cliente = db.Column(db.String(200), nullable=True)
-    email_cliente = db.Column(db.String(100), nullable=True)
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "id_compra": self.id_compra,
-            "id_cliente": self.id_cliente,
-            "data_emissao": self.data_emissao.isoformat(),
-            "valor_total": self.valor_total,
-            "stripe_charge_id": self.stripe_charge_id,
-            "status_pagamento": self.status_pagamento,
-            "cpf_cnpj": self.cpf_cnpj,
-            "nome_cliente": self.nome_cliente,
-            "endereco_cliente": self.endereco_cliente,
-            "email_cliente": self.email_cliente,
-        }
-
-
-class Categoria(db.Model):
-    __tablename__ = 'categorias'
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(100), nullable=False)
-    descricao = db.Column(db.String(255), nullable=True)
-    created_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-    updated_at = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-
-class Estorno(db.Model):
-    __tablename__ = 'estornos'
-
-    id = db.Column(db.Integer, primary_key=True)
-    id_compra = db.Column(db.Integer, nullable=False)
-    status = db.Column(db.String(50), nullable=False)
-    descricao = db.Column(db.String(255), nullable=True)
-    data = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
-
-with app.app_context():
-    db.create_all()
-
-
-def token_requerido(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        auth = request.headers.get('Authorization', None)
-        if not auth or not auth.startswith('Bearer '):
-            return jsonify({'erro': 'Token ausente ou inválido'}), 401
-
-        token = auth.split(' ')[1]
-        cliente_id = verificar_token(token)
-
-        if not cliente_id:
-            return jsonify({'erro': 'Token expirado ou inválido'}), 401
-
-        return f(cliente_id, *args, **kwargs)
-
-    return decorated
-
-
 
 
 def validar_turnstile(token, ip_usuario):
@@ -500,6 +329,198 @@ def cache_delete(key):
         del twofa_cache[key]
 
 
+def is_admin(user_id):
+    return int(user_id) == 1
+
+
+@app.route('/admin/clientes', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Lista todos os clientes com nome e sobrenome (Apenas Admin)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin (ID 1)'
+        }
+    ],
+    'responses': {
+        200: {'description': 'Lista retornada com sucesso'},
+        403: {'description': 'Acesso negado'}
+    }
+})
+def listar_todos_clientes(cliente_id_logado):
+    if not is_admin(cliente_id_logado):
+        return jsonify({'erro': 'Acesso negado.'}), 403
+
+    clientes = Cliente.query.all()
+
+    lista = []
+    for c in clientes:
+        lista.append({
+            'id': c.id,
+            'nome': c.nome,
+            'sobrenome': c.sobrenome,  # <--- ADICIONADO AQUI
+            'email': c.email,
+            'cpfCnpj': c.cpfCnpj,
+            'telefone': c.telefone,
+            'ativo': c.twofa_ativo
+        })
+
+    return jsonify(lista), 200
+
+
+@app.route('/admin/clientes/<int:id_alvo>', methods=['PUT'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Altera dados de qualquer cliente (Apenas Admin)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin'
+        },
+        {
+            'name': 'id_alvo',
+            'in': 'path',
+            'required': True,
+            'type': 'integer',
+            'description': 'ID do cliente que será alterado'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'nome': {'type': 'string'},
+                    'sobrenome': {'type': 'string'},  # <--- ADICIONADO NO SWAGGER
+                    'email': {'type': 'string'},
+                    'cpfCnpj': {'type': 'string'},
+                    'resetar_2fa': {'type': 'boolean'}
+                }
+            }
+        }
+    ]
+})
+def admin_atualizar_cliente(cliente_id_logado, id_alvo):
+    if not is_admin(cliente_id_logado):
+        return jsonify({'erro': 'Acesso negado.'}), 403
+
+    cliente = Cliente.query.get(id_alvo)
+    if not cliente:
+        return jsonify({'erro': 'Cliente alvo não encontrado.'}), 404
+
+    dados = request.get_json()
+
+    # Admin pode forçar a troca de qualquer dado
+    if 'nome' in dados: cliente.nome = dados['nome']
+    if 'sobrenome' in dados: cliente.sobrenome = dados['sobrenome']  # <--- LÓGICA DE ATUALIZAÇÃO
+    if 'email' in dados: cliente.email = dados['email']
+    if 'cpfCnpj' in dados: cliente.cpfCnpj = dados['cpfCnpj']
+
+    # Opção para Admin resetar o 2FA (caso cliente perca o celular)
+    if 'resetar_2fa' in dados and dados['resetar_2fa'] is True:
+        cliente.twofa_ativo = False
+        cliente.twofa_secret = None
+
+    try:
+        db.session.commit()
+        return jsonify({
+            'mensagem': f'Dados atualizados.',
+            'cliente': {
+                'id': cliente.id,
+                'nome_completo': f"{cliente.nome} {cliente.sobrenome}"
+            }
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao atualizar.'}), 500
+
+
+@app.route('/admin/clientes/<int:id_cliente>', methods=['DELETE'])
+@token_requerido
+@swag_from({
+    'tags': ['Área do Admin (ID 1)'],
+    'summary': 'Exclui cliente e todos os seus dados vinculados (Cascata manual)',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT do Admin'
+        },
+        {
+            'name': 'id_cliente',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do cliente que será excluído'
+        }
+    ],
+    'responses': {
+        200: {'description': 'Cliente e dados vinculados excluídos com sucesso'},
+        400: {'description': 'Erro de validação'},
+        403: {'description': 'Acesso negado'},
+        404: {'description': 'Cliente não encontrado'}
+    }
+})
+def admin_deletar_cliente(cliente_id_logado, id_cliente):
+    # 1. Verificação de Segurança
+    if int(cliente_id_logado) != 1:
+        return jsonify({'erro': 'Acesso negado. Apenas o Super Admin pode realizar esta ação.'}), 403
+
+    if int(id_cliente) == 1:
+        return jsonify({'erro': 'O Super Admin (ID 1) não pode ser excluído.'}), 400
+
+    # 2. Buscar o Cliente
+    cliente = Cliente.query.get(id_cliente)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado.'}), 404
+
+    try:
+        # --- PASSO 1 e 2: Deletar Itens e Compras ---
+        # Buscamos todas as compras desse cliente
+        compras = Compra.query.filter_by(id_cliente=id_cliente).all()
+
+        for compra in compras:
+            # Para cada compra, deletamos os ITENS primeiro
+            # (Verifique se o nome do seu model é ItemCompra ou ItensCompra e o nome da coluna)
+            itens = ItemCompra.query.filter_by(id_compra=compra.id).all()
+            for item in itens:
+                db.session.delete(item)
+
+            # Depois deletamos a COMPRA
+            db.session.delete(compra)
+
+        # --- PASSO 3: Deletar Endereços ---
+        enderecos = Endereco.query.filter_by(cliente_id=id_cliente).all()
+        for end in enderecos:
+            db.session.delete(end)
+
+        # --- PASSO 4: Deletar o Cliente ---
+        db.session.delete(cliente)
+
+        # Confirmar todas as alterações
+        db.session.commit()
+
+        return jsonify({'mensagem': f'Cliente #{id_cliente} e todos os dados vinculados foram excluídos.'}), 200
+
+    except Exception as e:
+        db.session.rollback()
+        print(f"Erro ao deletar cliente: {str(e)}")  # Log no terminal para debug
+        return jsonify({
+            'erro': 'Erro ao processar exclusão em cascata.',
+            'log': str(e)
+        }), 500
 # --- Rota de Cadastro ---
 @app.route('/clientes', methods=['POST'])
 @swag_from({
@@ -614,7 +635,7 @@ def gerar_2fa():
         return jsonify({'erro': 'Cliente já cadastrado'}), 400
 
     secret = pyotp.random_base32()
-    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.com")
+    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.Store")
 
     qr = qrcode.make(otp_uri)
     buffered = BytesIO()
@@ -920,13 +941,12 @@ def atualizar_cliente(usuario_logado_id, id):
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
-    'summary': 'Cadastrar compra com opções de produto (Cor, Tamanho, etc)',
-    'description': 'Registra compra, valida estoque e concatena opções na descrição do item.',
+    'summary': 'Cadastrar compra (Modelo Enxuto)',
+    'description': 'Registra compra. Frete e Descontos são salvos como itens na lista.',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
-            'type': 'string',
             'required': True,
             'description': 'Bearer <token>'
         },
@@ -937,10 +957,10 @@ def atualizar_cliente(usuario_logado_id, id):
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'id_cliente': {'type': 'integer'},
                     'id_endereco': {'type': 'integer'},
+                    'cupom': {'type': 'string'},
                     'valor_frete': {'type': 'number'},
-                    'tipo_frete': {'type': 'string', 'example': 'PAC'},
+                    'tipo_frete': {'type': 'string'},
                     'itens': {
                         'type': 'array',
                         'items': {
@@ -948,134 +968,161 @@ def atualizar_cliente(usuario_logado_id, id):
                             'properties': {
                                 'id_produto': {'type': 'integer'},
                                 'quantidade': {'type': 'integer'},
-                                'opcoes': {
-                                    'type': 'object',
-                                    'description': 'Objeto com as variações. Ex: {"Cor": "Azul", "Tamanho": "G"}'
-                                }
+                                'opcoes': {'type': 'object'}
                             }
                         }
                     }
-                }
+                },
+                'required': ['id_endereco', 'itens']
             }
         }
     ],
     'responses': {
         201: {'description': 'Compra criada'},
         400: {'description': 'Erro de validação'},
-        404: {'description': 'Não encontrado'}
+        403: {'description': 'Erro de autenticação'}
     }
 })
 def cadastrar_compra(cliente_id_token):
     dados = request.json or {}
+    id_cliente = cliente_id_token
 
-    id_cliente = dados.get('id_cliente')
     id_endereco = dados.get('id_endereco')
     itens = dados.get('itens')
-    valor_frete = dados.get('valor_frete', 0.0)
-    tipo_frete = dados.get('tipo_frete', 'Entrega')  # Pega o tipo (PAC/SEDEX) ou usa padrão
+    codigo_cupom = dados.get('cupom')
+    valor_frete = float(dados.get('valor_frete', 0.0))
+    tipo_frete = dados.get('tipo_frete', 'Entrega')
 
     # 1. Validações Básicas
-    if not id_cliente or not id_endereco or not itens or not isinstance(itens, list) or len(itens) == 0:
-        return jsonify({'erro': 'Dados inválidos. id_cliente, id_endereco e itens são obrigatórios'}), 400
+    if not id_endereco or not itens:
+        return jsonify({'erro': 'Dados inválidos.'}), 400
 
-    # 2. Validação do Cliente
+    # Busca cliente para pegar o E-mail (Obrigatório no Model Compra)
     cliente = Cliente.query.get(id_cliente)
     if not cliente:
-        return jsonify({'erro': 'Cliente não encontrado'}), 404
+        return jsonify({'erro': 'Cliente não encontrado.'}), 404
 
-    # 3. Validação do Endereço
+    # Busca endereço
     endereco = Endereco.query.filter_by(id=id_endereco, cliente_id=id_cliente).first()
     if not endereco:
-        return jsonify({'erro': 'Endereço não encontrado ou não pertence a este cliente'}), 404
-
-    # 4. Validação e Preparação dos Produtos
-    produtos_afetados = []
-
-    for item in itens:
-        id_produto = item.get('id_produto')
-        quantidade = item.get('quantidade')
-
-        # --- AQUI ESTÁ A MUDANÇA: Captura as opções ---
-        opcoes = item.get('opcoes', {})  # Ex: {"Cor": "Amarelo", "Tamanho": "M"}
-
-        if not id_produto or not isinstance(quantidade, int) or quantidade <= 0:
-            return jsonify({'erro': 'Item inválido (ID ou Quantidade)'}), 400
-
-        produto = Produto.query.get(id_produto)
-        if not produto:
-            return jsonify({'erro': f'Produto ID {id_produto} não encontrado'}), 400
-
-        if produto.quantidade < quantidade:
-            return jsonify({'erro': f'Estoque insuficiente para o produto "{produto.nome}"'}), 400
-
-        # --- FORMATAÇÃO DA DESCRIÇÃO ---
-        descricao_final = produto.nome
-
-        # Se houver opções, formata a string
-        if opcoes and isinstance(opcoes, dict):
-            # Cria uma lista ["Cor: Amarelo", "Tamanho: M"]
-            lista_atributos = [f"{chave}: {valor}" for chave, valor in opcoes.items()]
-            # Junta com hífen: "Cor: Amarelo - Tamanho: M"
-            texto_opcoes = " - ".join(lista_atributos)
-            # Concatena ao nome: "Camisa Brasil - Cor: Amarelo - Tamanho: M"
-            descricao_final = f"{produto.nome} - {texto_opcoes}"
-
-        produtos_afetados.append({
-            'produto': produto,
-            'quantidade': quantidade,
-            'valor_unitario': produto.preco_unitario,
-            'descricao': descricao_final  # Usa a descrição formatada
-        })
+        return jsonify({'erro': 'Endereço inválido.'}), 404
 
     try:
-        # 5. Criação da Compra (Cabeçalho)
+        # --- ETAPA 1: Preparação (Sem salvar nada ainda) ---
+        lista_para_inserir = []
+        total_produtos_bruto = 0.0
+
+        for item in itens:
+            id_prod = item.get('id_produto')
+            qtd = item.get('quantidade')
+            opcoes = item.get('opcoes', {})
+
+            if not id_prod or qtd <= 0:
+                return jsonify({'erro': 'Item inválido'}), 400
+
+            produto = Produto.query.get(id_prod)
+            if not produto:
+                return jsonify({'erro': f'Produto {id_prod} não encontrado'}), 400
+
+            # Formata descrição: "Camisa - Cor: Azul"
+            descricao_final = produto.nome
+            if opcoes:
+                txt = " - ".join([f"{k}: {v}" for k, v in opcoes.items()])
+                descricao_final = f"{produto.nome} - {txt}"
+
+            preco_item = float(produto.preco_unitario)
+            total_produtos_bruto += (preco_item * qtd)
+
+            lista_para_inserir.append({
+                'tipo': 'produto',
+                'produto_obj': produto,  # Objeto para baixar estoque depois
+                'id_produto': id_prod,
+                'descricao': descricao_final,
+                'quantidade': qtd,
+                'valor_unitario': preco_item,
+                'valor_total': preco_item * qtd
+            })
+
+        # --- ETAPA 2: Cálculo do Desconto ---
+        valor_desconto = 0.0
+        if codigo_cupom:
+            cupom_obj = CupomService.buscar_por_codigo(codigo_cupom)
+            if cupom_obj:
+                CupomService.validar_regras(cupom_obj, id_cliente)
+                valor_desconto = CupomService.calcular_desconto(cupom_obj, total_produtos_bruto)
+
+        # --- ETAPA 3: Persistência (Transação) ---
+
+        # A. Cria a Compra (Apenas os campos que existem no Model)
         compra = Compra(
             id_cliente=id_cliente,
             id_endereco=id_endereco,
-            email=cliente.email,
+            email=cliente.email,  # Campo obrigatório do model
             situacao_pagamento='pendente',
             ref=gerar_ref_unico()
         )
         db.session.add(compra)
-        db.session.flush()
+        db.session.flush()  # Gera o compra.id
 
-        # 6. Criação dos Itens
-        for item in produtos_afetados:
-            produto_obj = item['produto']
-            qtd = item['quantidade']
+        # B. Insere Produtos e Baixa Estoque
+        for item in lista_para_inserir:
+            # Baixa Estoque Atômica
+            afetados = db.session.query(Produto).filter(
+                Produto.id == item['id_produto'],
+                Produto.quantidade >= item['quantidade']
+            ).update(
+                {Produto.quantidade: Produto.quantidade - item['quantidade']},
+                synchronize_session=False
+            )
 
-            item_compra = ItemCompra(
+            if afetados == 0:
+                raise ValueError(f"Estoque insuficiente para {item['descricao']}")
+
+            # Insere ItemCompra
+            db.session.add(ItemCompra(
                 id_compra=compra.id,
-                descricao=item['descricao'],  # Salva a descrição com as opções
-                quantidade=qtd,
+                id_produto=item['id_produto'],
+                descricao=item['descricao'],
+                quantidade=item['quantidade'],
                 valor_unitario=item['valor_unitario'],
-                valor_total=qtd * item['valor_unitario'],
-                id_produto=id_produto
-            )
-            db.session.add(item_compra)
+                valor_total=item['valor_total']
+            ))
 
-            # Baixa no estoque
-            produto_obj.quantidade -= qtd
-
-        # 7. Item de Frete
+        # C. Insere Frete como Item (Se houver)
         if valor_frete > 0:
-            item_frete = ItemCompra(
+            db.session.add(ItemCompra(
                 id_compra=compra.id,
-                descricao=f'Frete ({tipo_frete})',  # Ex: Frete (SEDEX)
+                id_produto=None,  # Frete não tem ID de produto
+                descricao=f'Frete ({tipo_frete})',
                 quantidade=1,
-                valor_unitario=float(valor_frete),
-                valor_total=float(valor_frete)
-            )
-            db.session.add(item_frete)
+                valor_unitario=valor_frete,
+                valor_total=valor_frete
+            ))
+
+        # D. Insere Desconto como Item Negativo (Se houver)
+        if valor_desconto > 0:
+            db.session.add(ItemCompra(
+                id_compra=compra.id,
+                id_produto=None,  # Desconto não tem ID de produto
+                descricao=f'Desconto Cupom: {codigo_cupom}',
+                quantidade=1,
+                valor_unitario=-valor_desconto,  # Negativo!
+                valor_total=-valor_desconto  # Negativo!
+            ))
+
+            # Queima o cupom
+            CupomService.consumir_cupom_interno(codigo_cupom, id_cliente, compra.id)
 
         db.session.commit()
+        return jsonify({'id_compra': compra.id, 'msg': 'Compra realizada com sucesso'}), 201
 
-        return jsonify({'id_compra': compra.id, 'mensagem': 'Compra cadastrada com sucesso'}), 201
-
+    except ValueError as ve:
+        db.session.rollback()
+        return jsonify({'erro': str(ve)}), 400
     except Exception as e:
         db.session.rollback()
-        print(f"Erro no cadastro de compra: {e}")  # Log para debug
-        return jsonify({'erro': 'Erro ao processar compra', 'detalhes': str(e)}), 500
+        print(f"Erro crítico compra: {e}")
+        return jsonify({'erro': 'Erro interno ao processar compra'}), 500
 
 
 @app.route('/compras/<int:id_compra>', methods=['GET'])
@@ -1660,18 +1707,23 @@ def consultar_status_pagamento(cliente_id, id_compra):
     })
 
 
-@app.route('/envio/status', methods=['PUT'])
+@app.route('/admin/compra/<int:id_compra>/rastreio', methods=['PUT'])
 @token_requerido
 @swag_from({
-    'tags': ['Envio'],
-    'summary': 'Atualiza o código de rastreamento e o prazo de entrega de um item da compra processada',
+    'tags': ['Envio (Admin)'],
+    'summary': 'Atualiza o rastreio em todos os itens processados da compra',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
-            'type': 'string',
             'required': True,
-            'description': 'Token JWT no formato: Bearer <token>'
+            'type': 'string'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'required': True,
+            'type': 'integer'
         },
         {
             'name': 'body',
@@ -1680,79 +1732,55 @@ def consultar_status_pagamento(cliente_id, id_compra):
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'id_compra_processada': {
-                        'type': 'integer',
-                        'example': 10,
-                        'description': 'ID do item processado da compra'
-                    },
-                    'rastreamento': {
-                        'type': 'string',
-                        'example': 'TRACK987654321',
-                        'description': 'Código de rastreamento do envio'
-                    },
-                    'prazo_entrega': {
-                        'type': 'string',
-                        'format': 'date',
-                        'example': '2025-06-10',
-                        'description': 'Prazo estimado de entrega no formato YYYY-MM-DD'
-                    }
-                },
-                'required': ['id_compra_processada', 'rastreamento', 'prazo_entrega']
+                    'codigo_rastreio': {'type': 'string', 'example': 'NM123456789BR'},
+                    'prazo_entrega': {'type': 'string', 'example': '2025-12-31'}
+                }
             }
         }
     ],
     'responses': {
-        200: {
-            'description': 'Informações de envio atualizadas com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'mensagem': {'type': 'string'}
-                }
-            }
-        },
-        404: {
-            'description': 'Registro não encontrado',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'erro': {'type': 'string'}
-                }
-            }
-        },
-        400: {
-            'description': 'Campos obrigatórios ausentes ou inválidos',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'erro': {'type': 'string'}
-                }
-            }
-        }
+        200: {'description': 'Rastreio atualizado'},
+        404: {'description': 'Itens da compra não encontrados'}
     }
 })
-def atualizar_status_envio(client_id):
-    if int(client_id) != 1:
-        return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
-    dados = request.get_json()
-    id_proc = dados.get('id_compra_processada')
-    rastreamento = dados.get('rastreamento')
-    prazo_entrega = dados.get('prazo_entrega')
+def atualizar_rastreio_compra(cliente_id_logado, id_compra):
+    # 1. Validação de Admin
+    if int(cliente_id_logado) != 1:
+        return jsonify({'erro': 'Acesso negado. Apenas gerência.'}), 403
 
-    if not all([id_proc, rastreamento, prazo_entrega]):
+    data = request.get_json()
+    novo_rastreio = data.get('codigo_rastreio')
+    novo_prazo = data.get('prazo_entrega')  # Opcional, mas útil já que tem no banco
+
+    if not novo_rastreio:
+        return jsonify({'erro': 'O código de rastreio é obrigatório.'}), 400
+
+    # 2. Busca todos os itens processados vinculados a esse ID de compra
+    itens = CompraProcessada.query.filter_by(id_compra=id_compra).all()
+
+    if not itens:
+        return jsonify({'erro': 'Nenhum item processado encontrado para esta compra.'}), 404
+
+    try:
+        # 3. Atualiza o rastreamento em TODOS os itens dessa compra
+        for item in itens:
+            item.rastreamento = novo_rastreio
+            if novo_prazo:
+                item.prazo_entrega = novo_prazo
+
+        # 4. Salva no banco
+        db.session.commit()
+
         return jsonify({
-            'erro': 'Os campos id_compra_processada, rastreamento e prazo_entrega são obrigatórios.'
-        }), 400
+            'mensagem': 'Rastreio atualizado com sucesso em todos os itens.',
+            'id_compra': id_compra,
+            'codigo_rastreio': novo_rastreio,
+            'itens_atualizados': len(itens)
+        }), 200
 
-    registro = CompraProcessada.query.filter_by(id=id_proc).first()
-    if not registro:
-        return jsonify({'erro': 'Registro não encontrado para o ID fornecido.'}), 404
-
-    registro.rastreamento = rastreamento
-    registro.prazo_entrega = prazo_entrega
-    db.session.commit()
-
-    return jsonify({'mensagem': 'Código de rastreamento e prazo de entrega atualizados com sucesso.'})
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': f'Erro ao salvar: {str(e)}'}), 500
 
 
 
@@ -1962,7 +1990,6 @@ def allowed_file(filename):
             'required': True,
             'description': 'Bearer <token>'
         },
-        # ... outros campos (nome, descricao, preco, etc) mantidos ...
         {
             'name': 'nome', 'in': 'formData', 'type': 'string', 'required': True
         },
@@ -1995,7 +2022,7 @@ def allowed_file(filename):
             'type': 'file',
             'required': False,
             'description': 'Múltiplos arquivos para galeria (selecione vários)',
-            'allowMultiple': True  # Nota: Nem todo Swagger UI renderiza isso bem, mas a API aceitará
+            'allowMultiple': True
         }
     ],
     'responses': {
@@ -2015,14 +2042,18 @@ def cadastrar_produto_com_imagem(client_id):
     if capa.filename == '':
         return jsonify({'erro': 'Nenhum arquivo selecionado para capa'}), 400
 
-    filename_capa = None
-
+    # --- ALTERAÇÃO AQUI: Upload para Supabase em vez de salvar local ---
+    imagem_url = None
     if capa and allowed_file(capa.filename):
-        filename_capa = secure_filename(capa.filename)
-        capa.save(os.path.join(current_app.static_folder, 'uploads', filename_capa))
-    else:
-        return jsonify({'erro': 'Arquivo de capa inválido'}), 400
+        # Chama a função helper que envia para o bucket e retorna a URL pública
+        imagem_url = upload_supabase(capa, folder="produtos")
 
+        if not imagem_url:
+            return jsonify({'erro': 'Falha ao fazer upload da imagem de capa no Supabase'}), 500
+    else:
+        return jsonify({'erro': 'Arquivo de capa inválido (extensão não permitida)'}), 400
+
+    # 2. Captura dos dados do formulário
     try:
         nome = request.form.get('nome')
         descricao = request.form.get('descricao')
@@ -2035,19 +2066,20 @@ def cadastrar_produto_com_imagem(client_id):
             especificacoes_json = json.loads(request.form.get('especificacoes'))
 
     except (ValueError, TypeError):
-        return jsonify({'erro': 'Dados do formulário inválidos'}), 400
+        return jsonify({'erro': 'Dados do formulário inválidos (verifique preços e quantidades)'}), 400
     except json.JSONDecodeError:
         return jsonify({'erro': 'JSON de especificações inválido'}), 400
 
     if not Categoria.query.get(id_categoria):
         return jsonify({'erro': 'Categoria não encontrada'}), 404
 
+    # 3. Criação do Objeto Produto
     novo_produto = Produto(
         nome=nome,
         descricao=descricao,
         preco_unitario=preco_unitario,
         quantidade=quantidade,
-        imagem=f'static/uploads/{filename_capa}',
+        imagem=imagem_url,
         id_categoria=id_categoria,
         especificacoes=especificacoes_json
     )
@@ -2058,22 +2090,26 @@ def cadastrar_produto_com_imagem(client_id):
         db.session.flush()
     except Exception as e:
         db.session.rollback()
-        return jsonify({'erro': 'Erro ao iniciar cadastro', 'detalhes': str(e)}), 500
+        return jsonify({'erro': 'Erro ao iniciar cadastro no banco', 'detalhes': str(e)}), 500
 
     imagens_galeria = request.files.getlist('galeria')
 
     if imagens_galeria:
         for img in imagens_galeria:
-            if img.filename and allowed_file(img.filename):
-                fname = secure_filename(img.filename)
-                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
-                img.save(path_destino)
 
-                nova_img_bd = ProdutoImagem(
-                    caminho=f'static/uploads/{fname}',
-                    produto=novo_produto
-                )
-                db.session.add(nova_img_bd)
+            if img.filename and allowed_file(img.filename):
+
+
+                url_galeria = upload_supabase(img, folder="galeria")
+
+                if url_galeria:
+                    nova_img_bd = ProdutoImagem(
+                        caminho=url_galeria,  # URL do Supabase
+                        produto=novo_produto
+                    )
+                    db.session.add(nova_img_bd)
+                else:
+                    print(f"Erro ao fazer upload de uma imagem da galeria: {img.filename}")
 
     try:
         db.session.commit()
@@ -2083,39 +2119,49 @@ def cadastrar_produto_com_imagem(client_id):
 
     return jsonify({'mensagem': 'Produto cadastrado com sucesso', 'produto': novo_produto.to_dict()}), 201
 
+
 @app.route('/estoque/produtos', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Listar todos os produtos',
-    'description': 'Retorna uma lista de todos os produtos cadastrados no estoque, incluindo especificações técnicas.',
+    'summary': 'Listar produtos paginados',
+    'parameters': [
+        {
+            'name': 'page',
+            'in': 'query',
+            'type': 'integer',
+            'default': 1,
+            'description': 'Número da página'
+        },
+        {
+            'name': 'per_page',
+            'in': 'query',
+            'type': 'integer',
+            'default': 20,
+            'description': 'Itens por página'
+        }
+    ],
     'responses': {
         200: {
-            'description': 'Lista de produtos',
+            'description': 'Lista de produtos paginada',
             'schema': {
-                'type': 'array',
-                'items': {
-                    'type': 'object',
-                    'properties': {
-                        'id': {'type': 'integer'},
-                        'nome': {'type': 'string'},
-                        'descricao': {'type': 'string'},
-                        'quantidade': {'type': 'integer'},
-                        'preco_unitario': {'type': 'number', 'format': 'float'},
-                        'imagem': {'type': 'string'},
-                        'id_categoria': {'type': 'integer'},
-                        'especificacoes': {
-                            'type': 'object',
-                            'description': 'Objeto JSON com variações (tamanho, cor, voltagem, etc)'
-                        }
-                    }
+                'type': 'object',
+                'properties': {
+                    'produtos': {'type': 'array', 'items': {'type': 'object'}}, # Simplificado para visualização
+                    'total': {'type': 'integer'},
+                    'pages': {'type': 'integer'},
+                    'current_page': {'type': 'integer'}
                 }
             }
         }
     }
 })
 def listar_produtos():
-    produtos = Produto.query.all()
-    return jsonify([p.to_dict() for p in produtos])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 20, type=int)
+
+    pagination = Produto.query.paginate(page=page, per_page=per_page, error_out=False)
+
+    return jsonify([p.to_dict_short() for p in pagination.items])
 
 
 @app.route('/enderecos', methods=['POST'])
@@ -2351,6 +2397,7 @@ def deletar_endereco(cliente_id, id):
     'summary': 'Consultar produto por ID',
     'description': 'Retorna os dados do produto identificado pelo ID.',
     'parameters': [
+
         {
             'name': 'produto_id',
             'in': 'path',
@@ -2376,16 +2423,16 @@ def deletar_endereco(cliente_id, id):
         404: {'description': 'Produto não encontrado'}
     }
 })
-def consultar_produto(client_id,produto_id):
+def consultar_produto(produto_id):
     produto = Produto.query.get_or_404(produto_id)
-    return jsonify(produto.to_dict())
+    return jsonify(produto.to_dict_full())
 
 
 @app.route('/estoque/produtos/<int:produto_id>', methods=['PUT'])
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Atualizar produto, especificações e gerenciar galeria',
+    'summary': 'Atualizar produto, especificações e gerenciar galeria (Supabase)',
     'description': 'Atualiza dados básicos, substitui capa, adiciona novas fotos à galeria ou remove fotos existentes.',
     'consumes': ['multipart/form-data'],
     'parameters': [
@@ -2435,48 +2482,51 @@ def consultar_produto(client_id,produto_id):
     'responses': {
         200: {'description': 'Produto atualizado com sucesso'},
         400: {'description': 'Erro de validação ou JSON inválido'},
-        404: {'description': 'Produto não encontrado'}
+        404: {'description': 'Produto não encontrado'},
+        500: {'description': 'Erro no upload ou banco de dados'}
     }
 })
 def atualizar_produto(client_id, produto_id):
+    # 1. Verificação de Permissão (Mantida)
     if int(client_id) != 1:
         return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
 
     produto = Produto.query.get_or_404(produto_id)
 
-    # 1. Atualização da FOTO DE CAPA (Substituição)
+    # 2. Atualização da Capa (Mantida, pois é só um arquivo)
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
-            filename = secure_filename(nova_capa.filename)
-            upload_path = os.path.join(current_app.static_folder, 'uploads', filename)
-            nova_capa.save(upload_path)
-
-            # Aqui você poderia deletar o arquivo físico antigo se quisesse limpar espaço
-            produto.imagem = f'static/uploads/{filename}'
-        else:
-            return jsonify({'erro': 'Tipo de arquivo não permitido para capa'}), 400
-
-    # 2. Atualização de CAMPOS BÁSICOS
-    if request.form.get('nome'): produto.nome = request.form.get('nome')
-    if request.form.get('descricao'): produto.descricao = request.form.get('descricao')
-
-    # Tratamento numérico seguro
-    try:
-        if request.form.get('quantidade'):
-            produto.quantidade = int(request.form.get('quantidade'))
-        if request.form.get('preco_unitario'):
-            produto.preco_unitario = float(request.form.get('preco_unitario'))
-        if request.form.get('id_categoria'):
-            cat_id = int(request.form.get('id_categoria'))
-            if Categoria.query.get(cat_id):
-                produto.id_categoria = cat_id
+            nova_url_capa = upload_supabase(nova_capa, folder="produtos")
+            if nova_url_capa:
+                produto.imagem = nova_url_capa
             else:
-                return jsonify({'erro': 'Categoria inválida'}), 404
+                return jsonify({'erro': 'Falha ao enviar capa'}), 500
+        else:
+            return jsonify({'erro': 'Arquivo inválido para capa'}), 400
+
+    # 3. Atualização de Campos Simples (Mais limpo)
+    # Usamos um dicionário para mapear campos e tipos para evitar repetição
+    campos = {
+        'nome': (str, 'nome'),
+        'descricao': (str, 'descricao'),
+        'quantidade': (int, 'quantidade'),
+        'preco_unitario': (float, 'preco_unitario'),
+        'id_categoria': (int, 'id_categoria')
+    }
+
+    try:
+        for campo_form, (tipo, campo_model) in campos.items():
+            valor = request.form.get(campo_form)
+            if valor:
+                if campo_form == 'id_categoria':
+                    if not Categoria.query.get(int(valor)):
+                        return jsonify({'erro': 'Categoria inválida'}), 404
+                setattr(produto, campo_model, tipo(valor))
     except ValueError:
         return jsonify({'erro': 'Erro de formatação nos campos numéricos'}), 400
 
-    # 3. Atualização das ESPECIFICAÇÕES (JSON)
+    # 4. Atualização de JSON (Especificações)
     especificacoes_str = request.form.get('especificacoes')
     if especificacoes_str:
         try:
@@ -2484,61 +2534,83 @@ def atualizar_produto(client_id, produto_id):
         except json.JSONDecodeError:
             return jsonify({'erro': 'JSON de especificações inválido'}), 400
 
-    # ---------------------------------------------------------
-    # 4. GALERIA: Adicionar NOVAS imagens (Append)
-    # ---------------------------------------------------------
+    # ==============================================================================
+    # OTIMIZAÇÃO 1: Upload Paralelo da Galeria
+    # ==============================================================================
     novas_imagens_galeria = request.files.getlist('galeria')
+
     if novas_imagens_galeria:
-        for img in novas_imagens_galeria:
+        # Função auxiliar para ser executada em thread
+        def processar_upload(img):
             if img.filename and allowed_file(img.filename):
-                fname = secure_filename(img.filename)
-                path_destino = os.path.join(current_app.static_folder, 'uploads', fname)
-                img.save(path_destino)
+                url = upload_supabase(img, folder="galeria")
+                return url if url else None
+            return None
 
-                # Cria o registro na tabela secundária
-                nova_foto_db = ProdutoImagem(
-                    caminho=f'static/uploads/{fname}',
-                    produto=produto  # SQLAlchemy já vincula pelo objeto
-                )
-                db.session.add(nova_foto_db)
+        # Executa uploads simultâneos (máximo 5 por vez para não estourar conexões)
+        urls_para_salvar = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            resultados = list(executor.map(processar_upload, novas_imagens_galeria))
 
-    # ---------------------------------------------------------
-    # 5. GALERIA: Remover imagens ESPECÍFICAS (Delete)
-    # ---------------------------------------------------------
-    # Espera receber uma string JSON, ex: "[10, 25, 33]" contendo os IDs da tabela ProdutoImagem
+        # Adiciona ao banco apenas o que deu certo
+        for url in resultados:
+            if url:
+                db.session.add(ProdutoImagem(caminho=url, produto=produto))
+
+    # ==============================================================================
+    # OTIMIZAÇÃO 2: Bulk Delete (Remover Imagens em Lote)
+    # ==============================================================================
     imagens_remover_str = request.form.get('imagens_remover')
     if imagens_remover_str:
         try:
             ids_para_deletar = json.loads(imagens_remover_str)
-            if isinstance(ids_para_deletar, list):
-                # Busca as imagens que pertencem a este produto E estão na lista de exclusão
-                imagens_db = ProdutoImagem.query.filter(
+            if isinstance(ids_para_deletar, list) and ids_para_deletar:
+                # Deleta direto no banco sem carregar objetos para a memória (Performance)
+                ProdutoImagem.query.filter(
                     ProdutoImagem.id.in_(ids_para_deletar),
                     ProdutoImagem.id_produto == produto.id
-                ).all()
+                ).delete(synchronize_session=False)
 
-                for img_db in imagens_db:
-                    # Opcional: Remover arquivo físico
-                    # if os.path.exists(img_db.caminho): os.remove(...)
-                    db.session.delete(img_db)
         except json.JSONDecodeError:
-            return jsonify({'erro': 'Formato inválido em imagens_remover. Use uma lista JSON de IDs.'}), 400
+            return jsonify({'erro': 'Formato inválido em imagens_remover.'}), 400
 
-    # Commit final de todas as alterações
+    # 6. Commit Final
     try:
         db.session.commit()
+        # Retorna o dicionário completo (use o to_dict_full que criamos antes)
+        return jsonify(produto.to_dict_full()), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({'erro': 'Erro ao atualizar produto', 'detalhes': str(e)}), 500
 
-    return jsonify(produto.to_dict()), 200
 
+def get_bucket_path(url):
+    """
+    Transforma a URL completa do Supabase no caminho relativo do arquivo.
+    Ex: https://.../object/public/uploads/produtos/foto.jpg -> produtos/foto.jpg
+    """
+    if not url:
+        return None
+
+    if "supabase.co" not in url:
+        return None
+
+    try:
+        token = f"/object/public/{SUPABASE_BUCKET}/"
+        parts = url.split(token)
+
+        if len(parts) > 1:
+            return parts[1]
+    except Exception as e:
+        print(f"Erro ao extrair path: {e}")
+
+    return None
 
 @app.route('/estoque/produtos/<int:produto_id>', methods=['DELETE'])
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Excluir produto (limpa galeria) ou reduzir estoque',
+    'summary': 'Excluir produto e remover arquivos do Supabase',
     'responses': {
         200: {'description': 'Sucesso'},
         404: {'description': 'Produto não encontrado'}
@@ -2556,29 +2628,37 @@ def excluir_produto(client_id, produto_id):
 
         quantidade_param = request.args.get('quantidade', default=None, type=int)
 
-        # CENÁRIO 1: EXCLUSÃO TOTAL
+        # CENÁRIO 1: EXCLUSÃO TOTAL (Remove do Banco e do Supabase)
         if quantidade_param is None or quantidade_param >= produto.quantidade:
 
-            # 1. Remover arquivo da CAPA
-            if produto.imagem:
-                caminho_capa = os.path.join(current_app.root_path, produto.imagem)
-                if os.path.exists(caminho_capa):
-                    os.remove(caminho_capa)
+            # Lista para acumular os caminhos dos arquivos a serem deletados
+            arquivos_para_deletar = []
 
-            # 2. Remover arquivos da GALERIA
-            # --- A CORREÇÃO ESTÁ AQUI EMBAIXO ---
-            # Antes estava produto.imagens, agora mudamos para o nome que está no seu model:
+            # 1. Prepara a CAPA
+            if produto.imagem:
+                path_capa = get_bucket_path(produto.imagem)
+                if path_capa:
+                    arquivos_para_deletar.append(path_capa)
+
+            # 2. Prepara a GALERIA
             if produto.imagens_galeria:
                 for foto in produto.imagens_galeria:
-                    caminho_foto = os.path.join(current_app.root_path, foto.caminho)
-                    if os.path.exists(caminho_foto):
-                        os.remove(caminho_foto)
+                    path_foto = get_bucket_path(foto.caminho)
+                    if path_foto:
+                        arquivos_para_deletar.append(path_foto)
 
-            # 3. Remover do Banco de Dados
-            # O cascade='all, delete-orphan' no model fará a limpeza das linhas na tabela 'produto_imagens'
+            # 3. Executa a exclusão no Supabase (em lote)
+            if arquivos_para_deletar:
+                try:
+                    res = supabase.storage.from_(SUPABASE_BUCKET).remove(arquivos_para_deletar)
+                    print(f"Arquivos removidos do Supabase: {len(arquivos_para_deletar)}")
+                except Exception as e:
+                    print(f"Erro ao deletar arquivos do Supabase: {e}")
+                    # Não interrompe o fluxo, continua para deletar do banco
+
+            # 4. Remove do Banco de Dados
             db.session.delete(produto)
-
-            mensagem = "Produto e todas as suas imagens foram removidos."
+            mensagem = "Produto e imagens removidos com sucesso."
 
         # CENÁRIO 2: APENAS BAIXA NO ESTOQUE
         else:
@@ -2592,7 +2672,6 @@ def excluir_produto(client_id, produto_id):
         db.session.rollback()
         print(f"Erro ao excluir: {e}")
         return jsonify({'erro': 'Erro ao processar exclusão', 'detalhes': str(e)}), 500
-
 
 @app.route('/uploads/<path:filename>', methods=['GET'])
 def serve_uploads(filename):
@@ -3286,10 +3365,7 @@ Ideal para uma tela de gerenciamento de vendas.
         }
     }
 })
-def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_id vem do token_requerido
-    # O authenticated_cliente_id pode ser usado para verificar permissões de admin,
-    # mas para este exemplo, vamos assumir que quem tem token válido pode ver o dashboard.
-    # Em um sistema real, você verificaria se authenticated_cliente_id tem um papel de 'admin'.
+def admin_dashboard_vendas(authenticated_cliente_id):
 
     todas_as_compras = Compra.query.order_by(Compra.id.desc()).all()
     dashboard_data = []
@@ -3307,18 +3383,15 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
                 'valor_total_item': round(item_compra.valor_total, 2)
             })
 
-        # Informações de envio dos itens processados
         envio_info = []
-        # itens_processados = CompraProcessada.query.filter_by(id_compra=compra.id).all()
-        # Ajuste para pegar da CompraProcessada, que tem os dados de envio
         itens_processados_para_envio = CompraProcessada.query.filter_by(id_compra=compra.id).all()
         for item_proc in itens_processados_para_envio:
-            # Não incluir o frete como item de envio rastreável da mesma forma que produtos
+
             if item_proc.descricao.lower() != 'frete':
                 envio_info.append({
                     'id_compra_processada': item_proc.id,
                     'item_descricao': item_proc.descricao,
-                    'quantidade': item_proc.quantidade,  # Adicionado para clareza
+                    'quantidade': item_proc.quantidade,
                     'rastreamento': item_proc.rastreamento,
                     'prazo_entrega': item_proc.prazo_entrega
                 })
@@ -3330,7 +3403,7 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
         valor_total_final = 0.0
         if recibo:
             valor_total_final = recibo.valor_total
-        else:  # Fallback se não houver recibo ainda (ex: pagamento pendente)
+        else:
             valor_total_final = compra.valor_total()
 
         sale_info = {
@@ -3348,6 +3421,188 @@ def admin_dashboard_vendas(authenticated_cliente_id):  # authenticated_cliente_i
         dashboard_data.append(sale_info)
 
     return jsonify(dashboard_data), 200
+
+
+@app.route('/admin/dashboard/vendas/pendentes', methods=['GET'])
+@token_requerido
+@swag_from({
+    'tags': ['Admin Dashboard'],
+    'summary': 'Retorna dados consolidados de vendas pendentes para gerenciamento',
+    'description': '''
+Fornece uma visão geral de todas as vendas, incluindo informações do cliente,
+detalhes da compra, status de pagamento, itens comprados e informações de envio.
+Ideal para uma tela de gerenciamento de vendas.
+    ''',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Token JWT no formato: Bearer <token>'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Dados de vendas retornados com sucesso.',
+            'schema': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'id_compra': {'type': 'integer'},
+                        'cliente_id': {'type': 'integer'},
+                        'cliente_nome': {'type': 'string'},
+                        'cliente_email': {'type': 'string'},
+                        'data_compra': {'type': 'string', 'format': 'date-time',
+                                        'description': 'Data da emissão do recibo, se disponível'},
+                        'valor_total_compra': {'type': 'number', 'format': 'float'},
+                        'situacao_pagamento': {'type': 'string', 'example': 'aprovado'},
+                        'mercadopago_payment_id': {'type': 'string', 'nullable': True},
+                        'itens_comprados': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'descricao': {'type': 'string'},
+                                    'quantidade': {'type': 'integer'},
+                                    'valor_unitario': {'type': 'number', 'format': 'float'},
+                                    'valor_total_item': {'type': 'number', 'format': 'float'}
+                                }
+                            }
+                        },
+                        'informacoes_envio': {
+                            'type': 'array',
+                            'items': {
+                                'type': 'object',
+                                'properties': {
+                                    'item_descricao': {'type': 'string', 'description': 'Descrição do item processado'},
+                                    'quantidade': {'type': 'integer'},
+                                    'rastreamento': {'type': 'string', 'nullable': True},
+                                    'prazo_entrega': {'type': 'string', 'format': 'date', 'nullable': True}
+                                }
+                            },
+                            'description': 'Informações de envio dos itens processados da compra'
+                        }
+                    }
+                }
+            },
+            'examples': {
+                'application/json': [
+                    {
+                        "id_compra": 1,
+                        "cliente_id": 1,
+                        "cliente_nome": "Bruno Morais Guida",
+                        "cliente_email": "brunomorais444@gmail.com",
+                        "data_compra": "2025-06-03T14:30:00Z",
+                        "valor_total_compra": 150.75,
+                        "situacao_pagamento": "aprovado",
+                        "mercadopago_payment_id": "mp_123456789",
+                        "itens_comprados": [
+                            {
+                                "descricao": "Produto A",
+                                "quantidade": 2,
+                                "valor_unitario": 50.00,
+                                "valor_total_item": 100.00
+                            },
+                            {
+                                "descricao": "Produto B",
+                                "quantidade": 1,
+                                "valor_unitario": 38.25,
+                                "valor_total_item": 38.25
+                            },
+                            {
+                                "descricao": "Frete",
+                                "quantidade": 1,
+                                "valor_unitario": 12.50,
+                                "valor_total_item": 12.50
+                            }
+                        ],
+                        "informacoes_envio": [
+                            {
+                                "item_descricao": "Produto A",
+                                "quantidade": 2,
+                                "rastreamento": "BR123XYZ",
+                                "prazo_entrega": "2025-06-15"
+                            },
+                            {
+                                "item_descricao": "Produto B",
+                                "quantidade": 1,
+                                "rastreamento": "BR456ABC",
+                                "prazo_entrega": "2025-06-18"
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        401: {
+            'description': 'Não autorizado - Token inválido ou ausente'
+        }
+    }
+})
+def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
+
+    resultados = (
+        db.session.query(Compra, CompraProcessada)
+        .join(CompraProcessada, Compra.id == CompraProcessada.id_compra)
+        .filter(CompraProcessada.rastreamento.is_(None))
+        .order_by(CompraProcessada.created_at.desc())
+        .all()
+    )
+
+    dashboard_data = []
+    compras_processadas_map = {}
+
+    # Agrupa itens processados por compra
+    for compra, item_proc in resultados:
+        compras_processadas_map.setdefault(compra.id, {
+            'compra': compra,
+            'itens_processados': []
+        })['itens_processados'].append(item_proc)
+
+    for data in compras_processadas_map.values():
+        compra = data['compra']
+        itens_processados = data['itens_processados']
+
+        cliente = Cliente.query.get(compra.id_cliente)
+        recibo = Recibo.query.filter_by(id_compra=compra.id).first()
+
+        # Itens comprados
+        itens_info = [{
+            'descricao': item.descricao,
+            'quantidade': item.quantidade,
+            'valor_unitario': round(item.valor_unitario, 2),
+            'valor_total_item': round(item.valor_total, 2)
+        } for item in compra.itens]
+
+        # Informações de envio (exceto frete)
+        envio_info = [{
+            'id_compra_processada': item.id,
+            'item_descricao': item.descricao,
+            'quantidade': item.quantidade,
+            'rastreamento': item.rastreamento,
+            'prazo_entrega': item.prazo_entrega
+        } for item in itens_processados if item.descricao.lower() != 'frete']
+
+        data_compra_iso = recibo.data_emissao.isoformat() if recibo and recibo.data_emissao else None
+        valor_total_final = recibo.valor_total if recibo else compra.valor_total()
+
+        dashboard_data.append({
+            'id_compra': compra.id,
+            'cliente_id': compra.id_cliente,
+            'cliente_nome': f"{cliente.nome} {cliente.sobrenome}" if cliente else "N/A",
+            'cliente_email': cliente.email if cliente else "N/A",
+            'data_compra': data_compra_iso,
+            'valor_total_compra': round(valor_total_final, 2),
+            'situacao_pagamento': compra.situacao_pagamento,
+            'mercadopago_payment_id': compra.mercadopago_payment_id,
+            'itens_comprados': itens_info,
+            'informacoes_envio': envio_info
+        })
+
+    return jsonify(dashboard_data), 200
+
 
 def estimate_distance(cep1, cep2):
     p1, p2 = cep1[:2], cep2[:2]
@@ -3431,53 +3686,41 @@ def cancelar_compra(cliente_id, id_compra):
     if not compra:
         return jsonify({'erro': 'Compra não encontrada'}), 404
 
-    # Verifica permissão (Dono da compra ou Admin)
     if compra.id_cliente != int(cliente_id) and int(cliente_id) != 1:
         return jsonify({'erro': 'Permissão negada.'}), 403
 
-    # Evita cancelar duas vezes
     if compra.situacao_pagamento == 'cancelado':
         return jsonify({'erro': 'Esta compra já foi cancelada.'}), 400
 
     try:
-        # 1. Muda status da compra
         compra.situacao_pagamento = 'cancelado'
         db.session.add(compra)
 
-        # -----------------------------------------------------------
-        # 2. DEVOLUÇÃO DE ESTOQUE (AQUI ESTÁ A LÓGICA QUE VOCÊ PEDIU)
-        # -----------------------------------------------------------
         itens_compra = ItemCompra.query.filter_by(id_compra=id_compra).all()
 
         for item in itens_compra:
-            # Verifica se o item tem um ID de produto vinculado
             if item.id_produto:
                 produto = Produto.query.get(item.id_produto)
 
                 if produto:
-                    # Devolve a quantidade ao estoque
                     produto.quantidade += item.quantidade
-                    db.session.add(produto)  # Marca o produto para ser atualizado no commit
+                    db.session.add(produto)
 
-            # Se for item de frete, ele não tem id_produto, então é ignorado corretamente
 
-        # -----------------------------------------------------------
-        # 3. TENTATIVA DE ESTORNO FINANCEIRO (Opcional/Stripe/MP)
-        # -----------------------------------------------------------
+
         recibo = Recibo.query.filter_by(id_compra=id_compra).first()
         msg_estorno = "Nenhum pagamento online encontrado para estornar."
         status_estorno = "complete"
 
         if recibo and recibo.stripe_charge_id:
             try:
-                # Exemplo genérico de chamada de estorno
-                # sdk.refund().create(recibo.stripe_charge_id)
+
+                sdk.refund().create(recibo.stripe_charge_id)
                 msg_estorno = "Estorno solicitado ao gateway."
             except Exception as ex:
                 msg_estorno = f"Erro no gateway: {str(ex)}"
                 status_estorno = "manual_action_required"
 
-        # Salva o registro do cancelamento/estorno
         novo_estorno = Estorno(
             id_compra=id_compra,
             status=status_estorno,
@@ -3485,7 +3728,6 @@ def cancelar_compra(cliente_id, id_compra):
         )
         db.session.add(novo_estorno)
 
-        # 4. Efetiva todas as alterações (Compra, Produtos e Estorno)
         db.session.commit()
 
         return jsonify({
@@ -4278,30 +4520,30 @@ def obter_produtos_mais_vendidos():
 #     }
 # })
 # def simular_pagamento_aprovado():
-
+#
 #     data = request.get_json()
 #     id_compra = data.get('id_compra')
-
+#
 #     if not id_compra:
 #         return jsonify({'erro': 'id_compra é obrigatório'}), 400
-
+#
 #     compra = Compra.query.get(id_compra)
-
+#
 #     if not compra:
 #         return jsonify({'erro': 'Compra não encontrada'}), 404
-
+#
 #     if compra.situacao_pagamento != 'pendente':
 #         return jsonify({
 #             'erro': 'Compra não está pendente',
 #             'status_atual': compra.situacao_pagamento
 #         }), 400
-
+#
 #     try:
 #         status_anterior = compra.situacao_pagamento
 #         compra.situacao_pagamento = 'aprovado'
 #         compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
 #         db.session.add(compra)
-
+#
 #         for item in compra.itens:
 #             db.session.add(CompraProcessada(
 #                 id_compra=compra.id,
@@ -4310,9 +4552,9 @@ def obter_produtos_mais_vendidos():
 #                 quantidade=item.quantidade,
 #                 valor_total=item.valor_total
 #             ))
-
+#
 #         cliente = Cliente.query.get(compra.id_cliente)
-
+#
 #         endereco_formatado = "Endereço não encontrado"
 #         if compra.id_endereco:
 #             end_obj = Endereco.query.get(compra.id_endereco)
@@ -4321,9 +4563,9 @@ def obter_produtos_mais_vendidos():
 #                 if end_obj.complemento:
 #                     endereco_formatado += f" - {end_obj.complemento}"
 #                 endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
-
+#
 #         nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
-
+#
 #         db.session.add(Recibo(
 #             id_compra=compra.id,
 #             id_cliente=compra.id_cliente,
@@ -4335,16 +4577,16 @@ def obter_produtos_mais_vendidos():
 #             endereco_cliente=endereco_formatado,
 #             email_cliente=cliente.email if cliente else None,
 #         ))
-
+#
 #         db.session.commit()
-
+#
 #         return jsonify({
 #             'mensagem': 'Pagamento simulado com sucesso (TESTE)',
 #             'id_compra': compra.id,
 #             'status_anterior': status_anterior,
 #             'novo_status': 'aprovado'
 #         }), 200
-
+#
 #     except Exception as e:
 #         db.session.rollback()
 #         return jsonify({
@@ -4391,6 +4633,68 @@ def login_google():
 
     except ValueError:
         return jsonify({'erro': 'Token do Google inválido'}), 400
+
+
+@app.route('/webhook/mercadopago', methods=['POST'])
+def mercadopago_webhook():
+    x_signature = request.headers.get('x-signature')
+    x_request_id = request.headers.get('x-request-id')
+    data = request.get_json()
+
+
+    if not is_valid_signature(x_signature, x_request_id, data):
+        return jsonify({'error': 'Invalid signature'}), 403
+
+
+    topic = data.get('type') or data.get('topic')
+    resource_id = data.get('data', {}).get('id')
+
+    if topic == 'payment':
+        print(f"Recebi notificação de pagamento ID: {resource_id}")
+
+    return jsonify({'status': 'ok'}), 200
+
+
+def is_valid_signature(x_signature, x_request_id, data_json):
+    """
+    Valida se a notificação veio realmente do Mercado Pago usando HMAC SHA256.
+    """
+    if not x_signature or not MP_WEBHOOK_SECRET:
+        print("Aviso: Validação de assinatura ignorada (falta secret ou header).")
+        return True
+
+    try:
+        resource_id = data_json.get('data', {}).get('id')
+        if not resource_id:
+            resource_id = data_json.get('id')
+
+        parts = {k: v for k, v in [p.split('=') for p in x_signature.split(',')]}
+        ts = parts.get('ts')
+        hash_recebido = parts.get('v1')
+
+        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts};"
+
+        hmac_obj = hmac.new(
+            MP_WEBHOOK_SECRET.encode('utf-8'),
+            manifest.encode('utf-8'),
+            hashlib.sha256
+        )
+        hash_esperado = hmac_obj.hexdigest()
+
+        return hmac.compare_digest(hash_esperado, hash_recebido)
+
+    except Exception as e:
+        print(f"Erro na validação de assinatura: {e}")
+        return False
+
+
+@app.route("/keep-alive", methods=["GET"])
+def keep_alive():
+    return jsonify({
+        "status": "ok",
+        "message": "Back A ativo"
+    }), 200
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)
