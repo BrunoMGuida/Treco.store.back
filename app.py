@@ -38,8 +38,7 @@ from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
 from concurrent.futures import ThreadPoolExecutor
 from extensions import db,token_requerido,gerar_token
-from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
-    ProdutoImagem, Categoria, Comentario, Estorno
+from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -176,7 +175,7 @@ def validar_turnstile(token, ip_usuario):
         'remoteip': ip_usuario
     }
     try:
-        response = http_request.post(url, data=payload, timeout=5)
+        response = http_request.post(url, data=payload, timeout=15)
         return response.json().get('success', False)
     except:
         return False
@@ -2131,13 +2130,13 @@ def cadastrar_produto_com_imagem(client_id):
 @app.route('/estoque/produtos', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Listar todos os produtos (Sem paginação)',
-    'description': 'Retorna uma lista completa de todos os produtos cadastrados. Cuidado: pode ser lento se houver muitos registros.',
+    'summary': 'Listar produtos com nota média (Otimizado)',
+    'description': 'Retorna lista completa com a média calculada via SQL Aggregation.',
     'responses': {
         200: {
-            'description': 'Lista completa de produtos',
+            'description': 'Lista completa',
             'schema': {
-                'type': 'array',  # Agora é um Array direto
+                'type': 'array',
                 'items': {
                     'type': 'object',
                     'properties': {
@@ -2145,7 +2144,8 @@ def cadastrar_produto_com_imagem(client_id):
                         'nome': {'type': 'string'},
                         'preco': {'type': 'number'},
                         'imagem': {'type': 'string'},
-                        'estoque': {'type': 'integer'}
+                        'estoque': {'type': 'integer'},
+                        'media_avaliacao': {'type': 'number', 'example': 4.5}
                     }
                 }
             }
@@ -2153,11 +2153,31 @@ def cadastrar_produto_com_imagem(client_id):
     }
 })
 def listar_produtos():
-    # Busca TODOS os registros do banco de uma vez
-    produtos = Produto.query.all()
+    # Query Otimizada
+    resultados = db.session.query(
+        Produto,
+        # COALESCE garante que se a média for NULL, o banco retorne 0
+        func.coalesce(func.avg(Avaliacao.nota), 0).label('media')
+    ).outerjoin(
+        Avaliacao,
+        (Avaliacao.id_produto == Produto.id) & (Avaliacao.status == 'aprovado')
+    ).group_by(
+        Produto.id
+    ).order_by(
+        Produto.id.asc()  # Boa prática: manter uma ordem fixa (ex: ID)
+    ).all()
 
-    # Retorna a lista serializada usando a versão leve (short) para não travar o banco
-    return jsonify([p.to_dict_short() for p in produtos])
+    lista_final = []
+
+    for produto, media in resultados:
+        dados_produto = produto.to_dict_short()
+
+        # O valor já vem tratado do banco, basta converter para float e arredondar
+        dados_produto['media_avaliacao'] = round(float(media), 1)
+
+        lista_final.append(dados_produto)
+
+    return jsonify(lista_final)
 
 
 @app.route('/enderecos', methods=['POST'])
@@ -2838,71 +2858,61 @@ def listar_categorias():
 @app.route('/categoria/<int:id_categoria>', methods=['GET'])
 @swag_from({
     'tags': ['Categoria'],
-    'summary': 'Listar produtos por categoria',
-    'description': 'Retorna todos os produtos associados a uma categoria específica',
+    'summary': 'Listar produtos por categoria (Otimizado)',
+    'description': 'Retorna produtos e suas médias em uma única consulta eficiente.',
     'parameters': [
         {
             'name': 'id_categoria',
             'in': 'path',
             'type': 'integer',
             'required': True,
-            'description': 'ID da categoria para filtrar os produtos'
+            'description': 'ID da categoria'
         }
     ],
     'responses': {
         200: {
-            'description': 'Lista de produtos da categoria',
+            'description': 'Lista ordenada',
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'produtos': {
-                        'type': 'array',
-                        'items': {
-                            'type': 'object',
-                            'properties': {
-                                'id': {'type': 'integer'},
-                                'nome': {'type': 'string'},
-                                'descricao': {'type': 'string'},
-                                'quantidade': {'type': 'integer'},
-                                'preco_unitario': {'type': 'number', 'format': 'float'},
-                                'imagem': {'type': 'string'},
-                                'id_categoria': {'type': 'integer'}
-                            }
-                        }
-                    },
-                    'categoria': {
-                        'type': 'object',
-                        'properties': {
-                            'id': {'type': 'integer'},
-                            'nome': {'type': 'string'}
-                        }
-                    }
+                    'produtos': {'type': 'array', 'items': {'type': 'object'}},
+                    'categoria': {'type': 'object'}
                 }
             }
         },
-        404: {
-            'description': 'Categoria não encontrada'
-        },
-        401: {
-            'description': 'Não autorizado - Token inválido ou ausente'
-        }
+        404: {'description': 'Categoria não encontrada'}
     }
 })
 def listar_produtos_por_categoria(id_categoria):
-    # Primeiro verifica se a categoria existe
+    # 1. Verifica se categoria existe (Consulta rápida pela PK)
     categoria = Categoria.query.get(id_categoria)
-
     if not categoria:
         return jsonify({'erro': 'Categoria não encontrada'}), 404
 
-    # Busca os produtos da categoria usando join (como na query SQL)
-    produtos = db.session.query(Produto). \
-        join(Categoria, Produto.id_categoria == Categoria.id). \
-        filter(Categoria.id == id_categoria). \
-        all()
+    # 2. QUERY OTIMIZADA
+    # Seleciona o Produto e calcula a Média (AVG) na mesma busca.
+    # COALESCE(..., 0) garante que se não houver avaliação, a média seja 0 em vez de None
+    query_resultado = db.session.query(
+        Produto,
+        func.coalesce(func.avg(Avaliacao.nota), 0).label('media_calculada')
+    ).outerjoin(
+        Avaliacao,
+        (Avaliacao.id_produto == Produto.id) & (Avaliacao.status == 'aprovado')
+    ).filter(
+        Produto.id_categoria == id_categoria
+    ).group_by(
+        Produto.id
+    ).order_by(
+        desc('media_calculada')  # O Banco de dados já entrega ordenado
+    ).all()
 
-    # Formata a resposta
-    produtos_json = [produto.to_dict_short() for produto in produtos]
+    # 3. Montagem do JSON (O Python só formata, não calcula mais nada)
+    produtos_json = []
+
+    for produto, media in query_resultado:
+        p_dict = produto.to_dict_short()
+        p_dict['media_avaliacao'] = float(media)  # Usa o valor que veio do banco
+        produtos_json.append(p_dict)
 
     return jsonify({
         'produtos': produtos_json,
@@ -2912,43 +2922,27 @@ def listar_produtos_por_categoria(id_categoria):
         }
     }), 200
 
-
 @app.route('/compras', methods=['GET'])
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
-    'summary': 'Lista todas as compras do cliente (Mais antigas primeiro)',
-    'description': 'Retorna todas as compras feitas pelo cliente autenticado, ordenadas da mais antiga para a mais recente.',
+    'summary': 'Lista todas as compras do cliente',
+    'description': 'Retorna histórico de compras.',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
             'type': 'string',
             'required': True,
-            'description': 'Token JWT no formato: Bearer <token>'
+            'description': 'Bearer <token>'
         }
     ],
     'responses': {
-        200: {
-            'description': 'Lista de compras',
-            'examples': {
-                'application/json': [
-                    {
-                        "id_compra": 3,
-                        "data_compra": "2025-05-27 18:47:20",
-                        "situacao_pagamento": "aprovado",
-                        "status": "Pago",
-                        "valor_total": 2340.0,
-                        "itens":' [...]'
-                    }
-                ]
-            }
-        }
+        200: {'description': 'Lista de compras'}
     }
 })
 def listar_compras(cliente_id):
-    # AJUSTE AQUI: Adicionado .order_by(Compra.created_at.asc())
-    # asc() = Ascendente (Mais velho -> Mais novo)
+    # Ordenação por data decrescente (mais recente primeiro)
     compras = Compra.query.filter_by(id_cliente=cliente_id).order_by(Compra.created_at.desc()).all()
 
     resultado = []
@@ -2956,18 +2950,21 @@ def listar_compras(cliente_id):
     for compra in compras:
         itens = []
         for item in compra.itens:
+            # --- CORREÇÃO AQUI ---
+            # Adicionamos o id_produto manualmente na resposta
             itens.append({
                 'descricao': item.descricao,
                 'quantidade': item.quantidade,
                 'valor_unitario': item.valor_unitario,
-                'valor_total': item.valor_total
+                'valor_total': item.valor_total,
+                'id_produto': item.id_produto  # <--- O FRONTEND PRECISA DISSO
             })
 
-        # Tenta pegar valor do recibo, se não existir, soma os itens
+        # Lógica do Valor Total
         recibo = Recibo.query.filter_by(id_compra=compra.id).first()
-        valor_total = recibo.valor_total if recibo else sum(item['valor_total'] for item in itens)
+        valor_total = recibo.valor_total if recibo else sum(i['valor_total'] for i in itens)
 
-        # AJUSTE AQUI: Pegamos a data direto da Compra (created_at) para garantir a ordenação visual correta
+        # Formatação de Data
         data_formatada = compra.created_at.strftime("%Y-%m-%d %H:%M:%S") if compra.created_at else None
 
         resultado.append({
@@ -4405,7 +4402,7 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
 @swag_from({
     'tags': ['Destaques'],
     'summary': 'Retorna os 5 produtos mais vendidos',
-    'description': 'Consulta o histórico de itens comprados e retorna os produtos com maior volume de vendas.',
+    'description': 'Consulta o histórico de itens comprados e retorna os produtos com maior volume de vendas, incluindo a média de avaliações.',
     'responses': {
         200: {
             'description': 'Lista dos top 5 produtos',
@@ -4416,12 +4413,10 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
                     'properties': {
                         'id': {'type': 'integer'},
                         'nome': {'type': 'string'},
-                        'descricao': {'type': 'string'},
-                        'quantidade': {'type': 'integer', 'description': 'Estoque atual'},
-                        'preco_unitario': {'type': 'number', 'format': 'float'},
+                        'preco': {'type': 'number'},
                         'imagem': {'type': 'string'},
-                        'id_categoria': {'type': 'integer'},
-                        'especificacoes': {'type': 'object'}
+                        'estoque': {'type': 'integer'},
+                        'media_avaliacao': {'type': 'number', 'example': 4.8} # Novo campo
                     }
                 }
             }
@@ -4430,8 +4425,7 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
 })
 def obter_produtos_mais_vendidos():
     try:
-        # 1. Agregação: Agrupa por produto e soma a quantidade vendida
-        # Filtra id_produto is not None para ignorar itens como "Frete" que não têm ID de produto
+        # 1. Busca os IDs dos campeões de vendas
         top_vendas_query = db.session.query(
             ItemCompra.id_produto,
             func.sum(ItemCompra.quantidade).label('total_vendido')
@@ -4445,13 +4439,24 @@ def obter_produtos_mais_vendidos():
 
         lista_produtos = []
 
-        # 2. Montagem da lista final baseada no resultado da query
+        # 2. Para cada ID, busca os dados do produto E calcula a média
         for item in top_vendas_query:
             produto = Produto.query.get(item.id_produto)
 
             if produto:
-
+                # Transforma em dicionário básico
                 produto_dict = produto.to_dict_short()
+
+                # --- NOVO: Calcula a média de avaliações deste produto ---
+                media_nota = db.session.query(func.avg(Avaliacao.nota))\
+                    .filter(
+                        Avaliacao.id_produto == produto.id,
+                        Avaliacao.status == 'aprovado'
+                    ).scalar()
+
+                # Adiciona ao dicionário (se for None, assume 0.0)
+                produto_dict['media_avaliacao'] = round(float(media_nota or 0), 1)
+
                 lista_produtos.append(produto_dict)
 
         return jsonify(lista_produtos), 200
@@ -4459,135 +4464,135 @@ def obter_produtos_mais_vendidos():
     except Exception as e:
         return jsonify({'erro': 'Erro ao buscar produtos mais vendidos', 'detalhes': str(e)}), 500
 
-# @app.route('/pagamento/teste/aprovar', methods=['POST'])
-# @swag_from({
-#     'tags': ['Pagamento - Teste'],
-#     'summary': 'Simula aprovação de pagamento em ambiente de teste',
-#     'description': (
-#         'Endpoint exclusivo para ambiente de TESTE. '
-#         'Simula um pagamento aprovado sem consultar o Mercado Pago. '
-#         'Executa todo o fluxo de aprovação: atualização da compra, '
-#         'registro dos itens processados e geração de recibo.'
-#     ),
-#     'consumes': ['application/json'],
-#     'parameters': [
-#         {
-#             'name': 'body',
-#             'in': 'body',
-#             'required': True,
-#             'schema': {
-#                 'type': 'object',
-#                 'properties': {
-#                     'id_compra': {
-#                         'type': 'integer',
-#                         'example': 12345
-#                     }
-#                 },
-#                 'required': ['id_compra']
-#             }
-#         }
-#     ],
-#     'responses': {
-#         200: {
-#             'description': 'Pagamento simulado com sucesso',
-#             'schema': {
-#                 'type': 'object',
-#                 'properties': {
-#                     'mensagem': {'type': 'string'},
-#                     'id_compra': {'type': 'integer'},
-#                     'status_anterior': {'type': 'string'},
-#                     'novo_status': {'type': 'string'}
-#                 }
-#             }
-#         },
-#         400: {
-#             'description': 'Requisição inválida (compra não pendente ou id ausente)'
-#         },
-#         403: {
-#             'description': 'Endpoint não disponível em produção'
-#         },
-#         404: {
-#             'description': 'Compra não encontrada'
-#         },
-#         500: {
-#             'description': 'Erro interno ao simular pagamento'
-#         }
-#     }
-# })
-# def simular_pagamento_aprovado():
-#
-#     data = request.get_json()
-#     id_compra = data.get('id_compra')
-#
-#     if not id_compra:
-#         return jsonify({'erro': 'id_compra é obrigatório'}), 400
-#
-#     compra = Compra.query.get(id_compra)
-#
-#     if not compra:
-#         return jsonify({'erro': 'Compra não encontrada'}), 404
-#
-#     if compra.situacao_pagamento != 'pendente':
-#         return jsonify({
-#             'erro': 'Compra não está pendente',
-#             'status_atual': compra.situacao_pagamento
-#         }), 400
-#
-#     try:
-#         status_anterior = compra.situacao_pagamento
-#         compra.situacao_pagamento = 'aprovado'
-#         compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
-#         db.session.add(compra)
-#
-#         for item in compra.itens:
-#             db.session.add(CompraProcessada(
-#                 id_compra=compra.id,
-#                 id_cliente=compra.id_cliente,
-#                 descricao=item.descricao,
-#                 quantidade=item.quantidade,
-#                 valor_total=item.valor_total
-#             ))
-#
-#         cliente = Cliente.query.get(compra.id_cliente)
-#
-#         endereco_formatado = "Endereço não encontrado"
-#         if compra.id_endereco:
-#             end_obj = Endereco.query.get(compra.id_endereco)
-#             if end_obj:
-#                 endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
-#                 if end_obj.complemento:
-#                     endereco_formatado += f" - {end_obj.complemento}"
-#                 endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
-#
-#         nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
-#
-#         db.session.add(Recibo(
-#             id_compra=compra.id,
-#             id_cliente=compra.id_cliente,
-#             valor_total=round(compra.valor_total(), 2),
-#             stripe_charge_id='TESTE',
-#             status_pagamento='approved',
-#             cpf_cnpj=cliente.cpfCnpj if cliente else None,
-#             nome_cliente=nome_completo,
-#             endereco_cliente=endereco_formatado,
-#             email_cliente=cliente.email if cliente else None,
-#         ))
-#
-#         db.session.commit()
-#
-#         return jsonify({
-#             'mensagem': 'Pagamento simulado com sucesso (TESTE)',
-#             'id_compra': compra.id,
-#             'status_anterior': status_anterior,
-#             'novo_status': 'aprovado'
-#         }), 200
-#
-#     except Exception as e:
-#         db.session.rollback()
-#         return jsonify({
-#             'erro': 'Erro ao simular pagamento',
-#             'detalhe': str(e)
-#         }), 500
+@app.route('/pagamento/teste/aprovar', methods=['POST'])
+@swag_from({
+    'tags': ['Pagamento - Teste'],
+    'summary': 'Simula aprovação de pagamento em ambiente de teste',
+    'description': (
+        'Endpoint exclusivo para ambiente de TESTE. '
+        'Simula um pagamento aprovado sem consultar o Mercado Pago. '
+        'Executa todo o fluxo de aprovação: atualização da compra, '
+        'registro dos itens processados e geração de recibo.'
+    ),
+    'consumes': ['application/json'],
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra': {
+                        'type': 'integer',
+                        'example': 12345
+                    }
+                },
+                'required': ['id_compra']
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Pagamento simulado com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'mensagem': {'type': 'string'},
+                    'id_compra': {'type': 'integer'},
+                    'status_anterior': {'type': 'string'},
+                    'novo_status': {'type': 'string'}
+                }
+            }
+        },
+        400: {
+            'description': 'Requisição inválida (compra não pendente ou id ausente)'
+        },
+        403: {
+            'description': 'Endpoint não disponível em produção'
+        },
+        404: {
+            'description': 'Compra não encontrada'
+        },
+        500: {
+            'description': 'Erro interno ao simular pagamento'
+        }
+    }
+})
+def simular_pagamento_aprovado():
+
+    data = request.get_json()
+    id_compra = data.get('id_compra')
+
+    if not id_compra:
+        return jsonify({'erro': 'id_compra é obrigatório'}), 400
+
+    compra = Compra.query.get(id_compra)
+
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.situacao_pagamento != 'pendente':
+        return jsonify({
+            'erro': 'Compra não está pendente',
+            'status_atual': compra.situacao_pagamento
+        }), 400
+
+    try:
+        status_anterior = compra.situacao_pagamento
+        compra.situacao_pagamento = 'aprovado'
+        compra.mercadopago_payment_id = compra.mercadopago_payment_id or 'TESTE'
+        db.session.add(compra)
+
+        for item in compra.itens:
+            db.session.add(CompraProcessada(
+                id_compra=compra.id,
+                id_cliente=compra.id_cliente,
+                descricao=item.descricao,
+                quantidade=item.quantidade,
+                valor_total=item.valor_total
+            ))
+
+        cliente = Cliente.query.get(compra.id_cliente)
+
+        endereco_formatado = "Endereço não encontrado"
+        if compra.id_endereco:
+            end_obj = Endereco.query.get(compra.id_endereco)
+            if end_obj:
+                endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+                if end_obj.complemento:
+                    endereco_formatado += f" - {end_obj.complemento}"
+                endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
+
+        nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Teste"
+
+        db.session.add(Recibo(
+            id_compra=compra.id,
+            id_cliente=compra.id_cliente,
+            valor_total=round(compra.valor_total(), 2),
+            stripe_charge_id='TESTE',
+            status_pagamento='approved',
+            cpf_cnpj=cliente.cpfCnpj if cliente else None,
+            nome_cliente=nome_completo,
+            endereco_cliente=endereco_formatado,
+            email_cliente=cliente.email if cliente else None,
+        ))
+
+        db.session.commit()
+
+        return jsonify({
+            'mensagem': 'Pagamento simulado com sucesso (TESTE)',
+            'id_compra': compra.id,
+            'status_anterior': status_anterior,
+            'novo_status': 'aprovado'
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({
+            'erro': 'Erro ao simular pagamento',
+            'detalhe': str(e)
+        }), 500
 
 
 @app.route('/login/google', methods=['POST'])
@@ -4683,13 +4688,143 @@ def is_valid_signature(x_signature, x_request_id, data_json):
         return False
 
 
-@app.route("/keep-alive", methods=["GET"])
-def keep_alive():
-    return jsonify({
-        "status": "ok",
-        "message": "Back A ativo"
-    }), 200
+@app.route('/avaliacoes', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Avaliações'],
+    'summary': 'Avaliar um produto comprado',
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra': {'type': 'integer'},
+                    'id_produto': {'type': 'integer'},
+                    'nota': {'type': 'integer'},
+                    'titulo': {'type': 'string'},
+                    'comentario': {'type': 'string'}
+                },
+                'required': ['id_compra', 'id_produto', 'nota']
+            }
+        }
+    ],
+    'responses': { 201: {'description': 'Criado'}, 400: {'description': 'Erro'} }
+})
+def criar_avaliacao(cliente_id_token):
+    data = request.json
+    id_compra = data.get('id_compra')
+    id_produto = data.get('id_produto')
 
+    if not id_compra or not id_produto:
+        return jsonify({'erro': 'Dados incompletos.'}), 400
+
+    # 1. Verifica se a compra existe e é do usuário
+    compra = Compra.query.filter_by(id=id_compra, id_cliente=cliente_id_token).first()
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada.'}), 404
+
+    # 2. Verifica se o produto realmente faz parte dessa compra
+    # AQUI: Filtramos pelo id_compra E id_produto, como você sugeriu
+    item_valido = ItemCompra.query.filter_by(
+        id_compra=id_compra,
+        id_produto=id_produto
+    ).first()
+
+    if not item_valido:
+        return jsonify({'erro': 'Este produto não consta nesta compra.'}), 400
+
+    # 3. Verifica duplicidade (se já avaliou antes)
+    if Avaliacao.query.filter_by(id_compra=id_compra, id_produto=id_produto).first():
+        return jsonify({'erro': 'Você já avaliou este produto.'}), 409
+
+    # 4. Salva a avaliação
+    nova_avaliacao = Avaliacao(
+        id_cliente=cliente_id_token,
+        id_compra=id_compra,
+        id_produto=id_produto,
+        nota=int(data['nota']),
+        titulo=data.get('titulo', ''),
+        comentario=data.get('comentario', ''),
+        status='aprovado'
+    )
+
+    db.session.add(nova_avaliacao)
+    try:
+        db.session.commit()
+        return jsonify({'msg': 'Avaliação enviada com sucesso!'}), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/produtos/<int:id_produto>/avaliacoes', methods=['GET'])
+@swag_from({
+    'tags': ['Avaliações'],
+    'summary': 'Listar avaliações e média do produto',
+    'description': 'Retorna a média geral e a lista de avaliações aprovadas.',
+    'parameters': [
+        {
+            'name': 'id_produto',
+            'in': 'path',
+            'type': 'integer',
+            'required': True,
+            'description': 'ID do produto'
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Dados das avaliações',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'media': {'type': 'number', 'format': 'float', 'example': 4.5},
+                    'total_avaliacoes': {'type': 'integer', 'example': 150},
+                    'avaliacoes': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id': {'type': 'integer'},
+                                'autor': {'type': 'string'},
+                                'nota': {'type': 'integer'},
+                                'titulo': {'type': 'string'},
+                                'comentario': {'type': 'string'},
+                                'data': {'type': 'string'}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+})
+def listar_avaliacoes_produto(id_produto):
+    # 1. Busca a lista de avaliações (Limitada as ultimas 20 para exibir)
+    avaliacoes = Avaliacao.query.filter_by(
+        id_produto=id_produto,
+        status='aprovado'
+    ).order_by(Avaliacao.data_criacao.desc()).limit(20).all()
+
+    # 2. Calcula a média e o total (Baseado em TODAS as avaliações, não só as 20)
+    estatisticas = db.session.query(
+        func.avg(Avaliacao.nota),
+        func.count(Avaliacao.id)
+    ).filter_by(
+        id_produto=id_produto,
+        status='aprovado'
+    ).first()
+
+    media_nota = estatisticas[0] if estatisticas[0] else 0.0
+    total_count = estatisticas[1] if estatisticas[1] else 0
+
+    return jsonify({
+        "media": round(float(media_nota), 1), # Arredonda para 1 casa decimal (ex: 4.5)
+        "total_avaliacoes": total_count,
+        "avaliacoes": [av.to_dict() for av in avaliacoes]
+    })
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)
