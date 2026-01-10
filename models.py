@@ -132,6 +132,17 @@ class ItemCompra(db.Model):
     valor_total = db.Column(db.Float, nullable=False)
     id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
 
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "descricao": self.descricao,
+            "quantidade": self.quantidade,
+            "valor_unitario": self.valor_unitario,
+            "valor_total": self.valor_total,
+            # ADICIONE ESTA LINHA:
+            "id_produto": self.id_produto
+        }
+
 
 class CompraProcessada(db.Model):
     __tablename__ = 'compra_processada'
@@ -198,3 +209,42 @@ class Estorno(db.Model):
     descricao = db.Column(db.String(255), nullable=True)
     data = db.Column(db.DateTime, nullable=False, default=lambda: datetime.now(pytz.timezone('America/Sao_Paulo')))
 
+class Avaliacao(db.Model):
+    __tablename__ = 'avaliacoes'
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    # Relacionamentos
+    id_cliente = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
+    id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
+    id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
+
+    # Dados da Avaliação
+    nota = db.Column(db.Integer, nullable=False)  # 1 a 5
+    comentario = db.Column(db.Text, nullable=True)  # Opcional
+    titulo = db.Column(db.String(100), nullable=True)  # Ex: "Excelente produto!"
+
+    # Controle
+    status = db.Column(db.String(20), default='pendente')  # pendente, aprovado, rejeitado (Moderacao)
+    data_criacao = db.Column(db.DateTime, default=datetime.utcnow)
+
+    # Relacionamentos para facilitar queries (Backrefs)
+    cliente = db.relationship('Cliente', backref='avaliacoes')
+    produto = db.relationship('Produto', backref='avaliacoes')
+    compra = db.relationship('Compra', backref='avaliacoes')
+
+    # Garante que um cliente só avalie 1 produto por compra (evita spam)
+    __table_args__ = (
+        db.UniqueConstraint('id_compra', 'id_produto', name='unique_avaliacao_compra_produto'),
+    )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "autor": f"{self.cliente.nome} {self.cliente.sobrenome}" if self.cliente else "Anônimo",
+            "nota": self.nota,
+            "titulo": self.titulo,
+            "comentario": self.comentario,
+            "data": self.data_criacao.isoformat(),
+            "id_produto": self.id_produto
+        }
