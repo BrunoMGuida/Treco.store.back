@@ -233,7 +233,7 @@ def check_admin(user_id):
     return user_id == '1'
 
 
-@cupons_bp.route('/', methods=['POST'])
+@cupons_bp.route('', methods=['POST'])
 @token_requerido
 @swag_from(spec_criar_cupom)
 def criar_cupom(usuario_id_logado):
@@ -262,7 +262,7 @@ def criar_cupom(usuario_id_logado):
         return jsonify({"erro": str(e)}), 400
 
 
-@cupons_bp.route('/', methods=['GET'])
+@cupons_bp.route('', methods=['GET'])
 @token_requerido
 @swag_from(spec_listar_cupons)
 def listar_cupons(usuario_id_logado):

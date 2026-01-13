@@ -38,7 +38,8 @@ from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
 from concurrent.futures import ThreadPoolExecutor
 from extensions import db,token_requerido,gerar_token
-from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao
+from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
+    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -963,14 +964,50 @@ def enviar_compra_discord(compra):
         print(f"[Webhook Discord] Erro ao enviar: {e}")
 
 
-# --- Sua Rota Atualizada ---
 @app.route('/compras', methods=['POST'])
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
-    'summary': 'Cadastrar compra (Modelo Enxuto)',
-    'description': 'Registra compra e notifica no Discord.',
-    # ... (mantenha sua documentação swagger aqui) ...
+    'summary': 'Realizar compra (Checkout)',
+    'description': 'Processa a compra validando estoque e preço diretamente na Variação (SKU).',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_endereco': {'type': 'integer', 'example': 1},
+                    'cupom': {'type': 'string', 'example': 'DESCONTO10'},
+                    'valor_frete': {'type': 'number', 'example': 15.90},
+                    'tipo_frete': {'type': 'string', 'example': 'Sedex'},
+                    'itens': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'required': ['id_variacao', 'quantidade'],
+                            'properties': {
+                                'id_variacao': {'type': 'integer', 'description': 'ID do SKU'},
+                                'quantidade': {'type': 'integer'}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ],
+    'responses': {
+        201: {'description': 'Sucesso'},
+        500: {'description': 'Erro interno'}
+    }
 })
 def cadastrar_compra(cliente_id_token):
     dados = request.json or {}
@@ -1000,40 +1037,55 @@ def cadastrar_compra(cliente_id_token):
         total_produtos_bruto = 0.0
 
         for item in itens:
-            id_prod = item.get('id_produto')
-            qtd = item.get('quantidade')
-            opcoes = item.get('opcoes', {})
+            # O front manda 'id_variacao' (obrigatório agora)
+            id_variacao = item.get('id_variacao')
+            qtd = int(item.get('quantidade', 0))
 
-            if not id_prod or qtd <= 0:
-                return jsonify({'erro': 'Item inválido'}), 400
+            if not id_variacao or qtd <= 0:
+                return jsonify({'erro': 'Item inválido (sem variação ou quantidade zero)'}), 400
 
-            produto = Produto.query.get(id_prod)
-            if not produto:
-                return jsonify({'erro': f'Produto {id_prod} não encontrado'}), 400
+            # BUSCA A VARIAÇÃO (Aqui está o preço e o estoque agora)
+            variacao = ProdutoVariacao.query.get(id_variacao)
 
-            descricao_final = produto.nome
-            if opcoes:
-                txt = " - ".join([f"{k}: {v}" for k, v in opcoes.items()])
-                descricao_final = f"{produto.nome} - {txt}"
+            if not variacao:
+                return jsonify({'erro': f'Variação {id_variacao} não encontrada'}), 400
 
-            preco_item = float(produto.preco_unitario)
+            # Valida estoque na memória (o update no banco garante a integridade final)
+            if variacao.quantidade < qtd:
+                return jsonify({'erro': f'Estoque insuficiente para o item.'}), 400
+
+            # Pega o produto pai para pegar o Nome
+            produto_pai = variacao.produto
+
+            # Monta a descrição: "Nome Pai - Atributos"
+            desc_attrs = " | ".join(
+                [f"{k}: {v}" for k, v in variacao.atributos.items()]) if variacao.atributos else "Padrão"
+            descricao_final = f"{produto_pai.nome} - {desc_attrs}"
+
+            # CORREÇÃO DO ERRO: O preço vem de variacao.preco, NÃO de produto.preco_unitario
+            preco_item = float(variacao.preco)
+
             total_produtos_bruto += (preco_item * qtd)
 
             lista_para_inserir.append({
-                'id_produto': id_prod,
+                'id_variacao': id_variacao,  # ID para baixar estoque
+                'id_produto_pai': produto_pai.id,  # ID para histórico (opcional)
                 'descricao': descricao_final,
                 'quantidade': qtd,
                 'valor_unitario': preco_item,
                 'valor_total': preco_item * qtd
             })
 
-        # --- ETAPA 2: Cálculo do Desconto ---
+        # --- ETAPA 2: Descontos ---
         valor_desconto = 0.0
         if codigo_cupom:
             cupom_obj = CupomService.buscar_por_codigo(codigo_cupom)
             if cupom_obj:
-                CupomService.validar_regras(cupom_obj, id_cliente)
-                valor_desconto = CupomService.calcular_desconto(cupom_obj, total_produtos_bruto)
+                try:
+                    CupomService.validar_regras(cupom_obj, id_cliente)
+                    valor_desconto = CupomService.calcular_desconto(cupom_obj, total_produtos_bruto)
+                except ValueError as ve:
+                    return jsonify({'erro': str(ve)}), 400
 
         # --- ETAPA 3: Persistência ---
         compra = Compra(
@@ -1046,26 +1098,29 @@ def cadastrar_compra(cliente_id_token):
         db.session.add(compra)
         db.session.flush()
 
-        # Insere Produtos
-        for item in lista_para_inserir:
-            afetados = db.session.query(Produto).filter(
-                Produto.id == item['id_produto'],
-                Produto.quantidade >= item['quantidade']
+        # Insere Itens e Baixa Estoque
+        for item_data in lista_para_inserir:
+
+            # BAIXA DE ESTOQUE NA TABELA DE VARIAÇÕES
+            afetados = db.session.query(ProdutoVariacao).filter(
+                ProdutoVariacao.id == item_data['id_variacao'],
+                ProdutoVariacao.quantidade >= item_data['quantidade']
             ).update(
-                {Produto.quantidade: Produto.quantidade - item['quantidade']},
+                {ProdutoVariacao.quantidade: ProdutoVariacao.quantidade - item_data['quantidade']},
                 synchronize_session=False
             )
 
             if afetados == 0:
-                raise ValueError(f"Estoque insuficiente para {item['descricao']}")
+                raise ValueError(f"Estoque insuficiente no momento da compra: {item_data['descricao']}")
 
+            # Cria ItemCompra
             db.session.add(ItemCompra(
                 id_compra=compra.id,
-                id_produto=item['id_produto'],
-                descricao=item['descricao'],
-                quantidade=item['quantidade'],
-                valor_unitario=item['valor_unitario'],
-                valor_total=item['valor_total']
+                id_produto=item_data['id_produto_pai'],  # Mantém vínculo com o pai
+                descricao=item_data['descricao'],
+                quantidade=item_data['quantidade'],
+                valor_unitario=item_data['valor_unitario'],
+                valor_total=item_data['valor_total']
             ))
 
         # Insere Frete
@@ -1093,33 +1148,19 @@ def cadastrar_compra(cliente_id_token):
 
         db.session.commit()
 
-        # ==================================================================
-        # INTEGRAÇÃO DISCORD (Pós-Commit)
-        # ==================================================================
+        # Notificação (Thread separada)
         try:
-            # 1. Calcular valor final real para notificação
-            valor_final_real = total_produtos_bruto + valor_frete - valor_desconto
+            valor_final = total_produtos_bruto + valor_frete - valor_desconto
+            msg_prods = "\n".join([f"{i['quantidade']}x {i['descricao']}" for i in lista_para_inserir])
 
-            # 2. Formatar lista de produtos para string (Ex: "2x Camisa, 1x Boné")
-            lista_nomes = [f"{i['quantidade']}x {i['descricao']}" for i in lista_para_inserir]
-            produtos_str = "\n".join(lista_nomes)  # Quebra de linha fica bonito no Discord
-
-            # 3. Montar dados
-            dados_notificacao = {
-                "cliente": f"{cliente.nome} {cliente.sobrenome}",  # Ajuste conforme seu model Cliente
-                "pedido_id": compra.id,
-                "valor": valor_final_real,
-                "produto": produtos_str
-            }
-
-            # 4. Enviar em thread separada (não trava o retorno pro usuário)
-            threading.Thread(
-                target=enviar_compra_discord,
-                args=(dados_notificacao,)
-            ).start()
-
-        except Exception as e_discord:
-            print(f"Erro ao preparar notificação Discord: {e_discord}")
+            threading.Thread(target=enviar_compra_discord, args=({
+                                                                     "cliente": f"{cliente.nome}",
+                                                                     "pedido_id": compra.id,
+                                                                     "valor": valor_final,
+                                                                     "produto": msg_prods
+                                                                 },)).start()
+        except:
+            pass
 
         return jsonify({'id_compra': compra.id, 'msg': 'Compra realizada com sucesso'}), 201
 
@@ -1128,7 +1169,7 @@ def cadastrar_compra(cliente_id_token):
         return jsonify({'erro': str(ve)}), 400
     except Exception as e:
         db.session.rollback()
-        print(f"Erro crítico compra: {e}")
+        print(f"Erro crítico compra: {e}")  # Isso vai mostrar o erro real no console se acontecer de novo
         return jsonify({'erro': 'Erro interno ao processar compra'}), 500
 
 
@@ -1136,32 +1177,34 @@ def cadastrar_compra(cliente_id_token):
 @token_requerido
 @swag_from({
     'tags': ['Compras'],
+    'summary': 'Consultar detalhes do pedido',
+    'description': 'Retorna itens (com foto), status atual e código de rastreio se houver.',
     'parameters': [
         {
             'name': 'Authorization',
             'in': 'header',
             'type': 'string',
             'required': True,
-            'description': 'Token JWT no formato: Bearer <token>'
+            'description': 'Bearer <token>'
         },
         {
             'name': 'id_compra',
             'in': 'path',
             'type': 'integer',
-            'required': True,
-            'description': 'ID da compra a ser consultada'
+            'required': True
         }
     ],
     'responses': {
         200: {
-            'description': 'Compra encontrada',
+            'description': 'Detalhes recuperados',
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'id_compra': {'type': 'integer'},
-                    'id_cliente': {'type': 'integer'},
-                    'email': {'type': 'string'},
-                    'situacao_pagamento': {'type': 'string'},
+                    'id': {'type': 'integer'},
+                    'data_compra': {'type': 'string'},
+                    'situacao': {'type': 'string'},
+                    'codigo_rastreio': {'type': 'string'},
+                    'total': {'type': 'number'},
                     'itens': {
                         'type': 'array',
                         'items': {
@@ -1169,51 +1212,78 @@ def cadastrar_compra(cliente_id_token):
                             'properties': {
                                 'descricao': {'type': 'string'},
                                 'quantidade': {'type': 'integer'},
-                                'valor_unitario': {'type': 'number', 'format': 'float'},
-                                'subtotal': {'type': 'number', 'format': 'float'}
+                                'valor_unitario': {'type': 'number'},
+                                'subtotal': {'type': 'number'},
+                                'imagem': {'type': 'string'}
                             }
                         }
-                    },
-                    'valor_total': {'type': 'number', 'format': 'float'}
+                    }
                 }
             }
         },
-        403: {
-            'description': 'Acesso negado: esta compra não pertence ao cliente autenticado'
-        },
-        404: {
-            'description': 'Compra não encontrada'
-        }
+        403: {'description': 'Acesso negado'},
+        404: {'description': 'Compra não encontrada'}
     }
 })
-def consultar_compra(id_cliente, id_compra):  # id_cliente vem do token
-    compra = Compra.query.get(id_compra)
-    if not compra:
-        return jsonify({'erro': 'Compra não encontrada'}), 404
+def consultar_compra(id_cliente, id_compra):
+    try:
+        compra = Compra.query.get(id_compra)
 
-    if compra.id_cliente != int(id_cliente):
-        return jsonify({'erro': 'Acesso negado: esta compra não pertence ao cliente autenticado'}), 403
+        if not compra:
+            return jsonify({'erro': 'Compra não encontrada'}), 404
 
-    cliente = Cliente.query.get(compra.id_cliente)
-    email_cliente = cliente.email if cliente else compra.email
+        # Segurança: Verifica dono
+        if int(compra.id_cliente) != int(id_cliente):
+            return jsonify({'erro': 'Acesso negado.'}), 403
 
-    itens = [{
-        'descricao': item.descricao,
-        'quantidade': item.quantidade,
-        'valor_unitario': round(item.valor_unitario, 2),
-        'subtotal': round(item.quantidade * item.valor_unitario, 2)
-    } for item in compra.itens]
+        lista_itens = []
+        soma_total = 0.0
 
-    valor_total = round(compra.valor_total(), 2)
+        # Itera sobre os itens (com proteção)
+        for item in getattr(compra, 'itens', []):
+            try:
+                imagem_url = None
+                # Tenta pegar imagem do produto pai
+                if item.id_produto and hasattr(item, 'produto') and item.produto:
+                    imagem_url = item.produto.imagem
 
-    return jsonify({
-        'id_compra': compra.id,
-        'id_cliente': compra.id_cliente,
-        'email': email_cliente,
-        'situacao_pagamento': compra.situacao_pagamento,
-        'itens': itens,
-        'valor_total': valor_total
-    })
+                val_unit = float(item.valor_unitario or 0.0)
+                val_total = float(item.valor_total or 0.0)
+
+                lista_itens.append({
+                    'descricao': item.descricao,
+                    'quantidade': item.quantidade,
+                    'valor_unitario': val_unit,
+                    'subtotal': val_total,
+                    'imagem': imagem_url,
+                    'tipo': 'produto' if item.id_produto else 'servico'
+                })
+                soma_total += val_total
+            except Exception as e_item:
+                print(f"Erro ao processar item {item.id}: {e_item}")
+
+        # --- CORREÇÃO AQUI: Usar 'created_at' ---
+        data_formatada = None
+        if compra.created_at:
+            data_formatada = compra.created_at.isoformat()
+
+        # --- PROTEÇÃO: codigo_rastreio ---
+        # Como não vi esse campo no seu Model, uso getattr para não quebrar se não existir
+        cod_rastreio = getattr(compra, 'codigo_rastreio', None)
+
+        return jsonify({
+            'id': compra.id,
+            'data_compra': data_formatada, # O front recebe como 'data_compra'
+            'situacao': compra.situacao_pagamento,
+            'codigo_rastreio': cod_rastreio,
+            'itens': lista_itens,
+            'valor_total': round(soma_total, 2)
+        }), 200
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'erro': 'Erro interno ao consultar compra', 'detalhes': str(e)}), 500
 
 
 @app.route('/pagamento/<int:id_compra>', methods=['POST'])
@@ -1982,12 +2052,20 @@ def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
+import json
+from flask import request, jsonify
+from flasgger import swag_from
+
+
+# Importe seus models: Produto, ProdutoVariacao, ProdutoImagem, Categoria, db
+# Importe suas funções auxiliares: allowed_file, upload_supabase
+
 @app.route('/estoque/produtos', methods=['POST'])
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Cadastrar produto com especificações e galeria de imagens',
-    'description': 'Cadastra produto com 1 imagem de capa (obrigatória) e múltiplas imagens de galeria (opcional).',
+    'summary': 'Cadastrar produto com variações (SKUs) e galeria',
+    'description': 'Cria um produto pai e suas variações (ex: tamanhos/cores). "variacoes" deve ser um JSON string.',
     'consumes': ['multipart/form-data'],
     'parameters': [
         {
@@ -1997,96 +2075,104 @@ def allowed_file(filename):
             'required': True,
             'description': 'Bearer <token>'
         },
+        # Dados do Pai (Vitrine)
+        {'name': 'nome', 'in': 'formData', 'type': 'string', 'required': True},
+        {'name': 'descricao', 'in': 'formData', 'type': 'string', 'required': True},
+        {'name': 'id_categoria', 'in': 'formData', 'type': 'integer', 'required': True},
+        {'name': 'especificacoes', 'in': 'formData', 'type': 'string',
+         'description': 'JSON com dados gerais (Marca, Material). Ex: {"marca": "Nike"}'},
+
+        # Dados das Variações (Filhos)
         {
-            'name': 'nome', 'in': 'formData', 'type': 'string', 'required': True
+            'name': 'variacoes',
+            'in': 'formData',
+            'type': 'string',
+            'required': True,
+            'description': 'ARRAY JSON: [{"atributos": {"cor": "Azul"}, "preco": 50.0, "quantidade": 10, "sku": "AZ-P"}]'
         },
-        {
-            'name': 'descricao', 'in': 'formData', 'type': 'string', 'required': True
-        },
-        {
-            'name': 'preco_unitario', 'in': 'formData', 'type': 'number', 'required': True
-        },
-        {
-            'name': 'quantidade', 'in': 'formData', 'type': 'integer', 'required': True
-        },
-        {
-            'name': 'id_categoria', 'in': 'formData', 'type': 'integer', 'required': True
-        },
-        {
-            'name': 'especificacoes', 'in': 'formData', 'type': 'string', 'description': 'JSON: {"tamanho": ["P","M"]}'
-        },
-        # MUDANÇA NAS IMAGENS
+
+        # Imagens
         {
             'name': 'imagem',
             'in': 'formData',
             'type': 'file',
             'required': True,
-            'description': 'IMAGEM DE CAPA (Principal)'
+            'description': 'Capa principal'
         },
         {
             'name': 'galeria',
             'in': 'formData',
             'type': 'file',
             'required': False,
-            'description': 'Múltiplos arquivos para galeria (selecione vários)',
+            'description': 'Imagens da galeria',
             'allowMultiple': True
         }
     ],
     'responses': {
-        201: {'description': 'Produto criado'},
-        400: {'description': 'Erro de validação'}
+        201: {'description': 'Produto criado com sucesso'},
+        400: {'description': 'Erro de validação'},
+        500: {'description': 'Erro interno'}
     }
 })
-def cadastrar_produto_com_imagem(client_id):
+def cadastrar_produto_com_variacoes(client_id):
     if int(client_id) != 1:
         return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
 
-    # 1. Validação e Upload da CAPA (Obrigatória)
+    # ==============================================================================
+    # 1. VALIDAÇÃO E UPLOAD DA CAPA (Obrigatória)
+    # ==============================================================================
     if 'imagem' not in request.files:
-        return jsonify({'erro': 'Imagem de capa (campo "imagem") é obrigatória'}), 400
+        return jsonify({'erro': 'Imagem de capa é obrigatória'}), 400
 
     capa = request.files['imagem']
     if capa.filename == '':
         return jsonify({'erro': 'Nenhum arquivo selecionado para capa'}), 400
 
-    # --- ALTERAÇÃO AQUI: Upload para Supabase em vez de salvar local ---
     imagem_url = None
     if capa and allowed_file(capa.filename):
-        # Chama a função helper que envia para o bucket e retorna a URL pública
         imagem_url = upload_supabase(capa, folder="produtos")
-
         if not imagem_url:
-            return jsonify({'erro': 'Falha ao fazer upload da imagem de capa no Supabase'}), 500
+            return jsonify({'erro': 'Falha no upload da capa'}), 500
     else:
-        return jsonify({'erro': 'Arquivo de capa inválido (extensão não permitida)'}), 400
+        return jsonify({'erro': 'Arquivo de capa inválido'}), 400
 
-    # 2. Captura dos dados do formulário
+    # ==============================================================================
+    # 2. CAPTURA DOS DADOS DO PAI
+    # ==============================================================================
     try:
         nome = request.form.get('nome')
         descricao = request.form.get('descricao')
-        preco_unitario = float(request.form.get('preco_unitario'))
-        quantidade = int(request.form.get('quantidade'))
         id_categoria = int(request.form.get('id_categoria'))
 
+        # Especificações Gerais (Marca, Material, etc - Coisas que não mudam entre variações)
         especificacoes_json = None
         if request.form.get('especificacoes'):
             especificacoes_json = json.loads(request.form.get('especificacoes'))
 
+        # Captura das Variações (Lista de SKUs)
+        variacoes_str = request.form.get('variacoes')
+        if not variacoes_str:
+            return jsonify({'erro': 'O campo "variacoes" é obrigatório'}), 400
+
+        variacoes_list = json.loads(variacoes_str)
+        if not isinstance(variacoes_list, list) or len(variacoes_list) == 0:
+            return jsonify({'erro': 'O campo "variacoes" deve ser uma lista com pelo menos um item'}), 400
+
     except (ValueError, TypeError):
-        return jsonify({'erro': 'Dados do formulário inválidos (verifique preços e quantidades)'}), 400
+        return jsonify({'erro': 'Erro nos tipos de dados (verifique números)'}), 400
     except json.JSONDecodeError:
-        return jsonify({'erro': 'JSON de especificações inválido'}), 400
+        return jsonify({'erro': 'JSON de especificações ou variações inválido'}), 400
 
     if not Categoria.query.get(id_categoria):
         return jsonify({'erro': 'Categoria não encontrada'}), 404
 
-    # 3. Criação do Objeto Produto
+    # ==============================================================================
+    # 3. CRIAÇÃO DO PRODUTO PAI (Vitrine)
+    # ==============================================================================
     novo_produto = Produto(
         nome=nome,
         descricao=descricao,
-        preco_unitario=preco_unitario,
-        quantidade=quantidade,
-        imagem=imagem_url,
+        imagem=imagem_url,  # URL do Supabase
         id_categoria=id_categoria,
         especificacoes=especificacoes_json
     )
@@ -2094,44 +2180,79 @@ def cadastrar_produto_com_imagem(client_id):
     db.session.add(novo_produto)
 
     try:
+        # O flush envia os dados para o banco e gera o ID do novo_produto,
+        # mas não efetiva a transação (rollback ainda é possível)
         db.session.flush()
     except Exception as e:
         db.session.rollback()
-        return jsonify({'erro': 'Erro ao iniciar cadastro no banco', 'detalhes': str(e)}), 500
+        return jsonify({'erro': 'Erro ao criar produto pai', 'detalhes': str(e)}), 500
 
+    # ==============================================================================
+    # 4. CRIAÇÃO DAS VARIAÇÕES (Filhos)
+    # ==============================================================================
+    try:
+        for var in variacoes_list:
+            # Validação básica dos campos da variação
+            if 'preco' not in var or 'quantidade' not in var or 'atributos' not in var:
+                raise ValueError(f"Dados incompletos na variação: {var}")
+
+            nova_variacao = ProdutoVariacao(
+                produto_id=novo_produto.id,  # Usa o ID gerado no flush
+                atributos=var['atributos'],  # ex: {"cor": "Azul", "tamanho": "P"}
+                preco=float(var['preco']),
+                quantidade=int(var['quantidade']),
+                sku=var.get('sku')  # Opcional
+            )
+            db.session.add(nova_variacao)
+
+    except ValueError as ve:
+        db.session.rollback()
+        return jsonify({'erro': str(ve)}), 400
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': 'Erro ao processar variações', 'detalhes': str(e)}), 500
+
+    # ==============================================================================
+    # 5. UPLOAD DA GALERIA
+    # ==============================================================================
     imagens_galeria = request.files.getlist('galeria')
 
     if imagens_galeria:
         for img in imagens_galeria:
-
             if img.filename and allowed_file(img.filename):
-
-
                 url_galeria = upload_supabase(img, folder="galeria")
 
                 if url_galeria:
                     nova_img_bd = ProdutoImagem(
-                        caminho=url_galeria,  # URL do Supabase
-                        produto=novo_produto
+                        caminho=url_galeria,
+                        produto=novo_produto  # SQLAlchemy gerencia a FK aqui
                     )
                     db.session.add(nova_img_bd)
                 else:
-                    print(f"Erro ao fazer upload de uma imagem da galeria: {img.filename}")
+                    # Opcional: Decidir se falha tudo ou só ignora a imagem ruim
+                    print(f"Aviso: Erro upload galeria {img.filename}")
 
+    # ==============================================================================
+    # 6. COMMIT FINAL
+    # ==============================================================================
     try:
         db.session.commit()
     except Exception as e:
         db.session.rollback()
-        return jsonify({'erro': 'Erro ao salvar produto e galeria', 'detalhes': str(e)}), 500
+        return jsonify({'erro': 'Erro fatal ao salvar no banco', 'detalhes': str(e)}), 500
 
-    return jsonify({'mensagem': 'Produto cadastrado com sucesso', 'produto': novo_produto.to_dict()}), 201
+    # Retorna o produto formatado (assumindo que seu Produto.to_dict_full já trata as variações)
+    return jsonify({
+        'mensagem': 'Produto cadastrado com sucesso',
+        'produto': novo_produto.to_dict_full()
+    }), 201
 
 
 @app.route('/estoque/produtos', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Listar produtos com nota média (Otimizado)',
-    'description': 'Retorna lista completa com a média calculada via SQL Aggregation.',
+    'summary': 'Listar produtos com preço "a partir de", estoque total e nota média',
+    'description': 'Retorna lista otimizada. Preço é o menor valor entre as variações e Estoque é a soma de todas as variações.',
     'responses': {
         200: {
             'description': 'Lista completa',
@@ -2142,9 +2263,10 @@ def cadastrar_produto_com_imagem(client_id):
                     'properties': {
                         'id': {'type': 'integer'},
                         'nome': {'type': 'string'},
-                        'preco': {'type': 'number'},
+                        'preco_a_partir_de': {'type': 'number',
+                                              'description': 'Menor preço encontrado entre as variações'},
                         'imagem': {'type': 'string'},
-                        'estoque': {'type': 'integer'},
+                        'estoque_total': {'type': 'integer', 'description': 'Soma do estoque de todas as variações'},
                         'media_avaliacao': {'type': 'number', 'example': 4.5}
                     }
                 }
@@ -2153,27 +2275,50 @@ def cadastrar_produto_com_imagem(client_id):
     }
 })
 def listar_produtos():
-    # Query Otimizada
+    # 1. Subquery para calcular a Média de Avaliações (apenas aprovadas)
+    # .correlate(Produto) liga essa subquery à query principal
+    sq_media = db.session.query(func.avg(Avaliacao.nota)) \
+        .filter(Avaliacao.id_produto == Produto.id) \
+        .filter(Avaliacao.status == 'aprovado') \
+        .correlate(Produto) \
+        .scalar_subquery()
+
+    # 2. Subquery para pegar o Menor Preço (Preço "A partir de")
+    sq_menor_preco = db.session.query(func.min(ProdutoVariacao.preco)) \
+        .filter(ProdutoVariacao.produto_id == Produto.id) \
+        .correlate(Produto) \
+        .scalar_subquery()
+
+    # 3. Subquery para somar o Estoque Total
+    sq_estoque_total = db.session.query(func.sum(ProdutoVariacao.quantidade)) \
+        .filter(ProdutoVariacao.produto_id == Produto.id) \
+        .correlate(Produto) \
+        .scalar_subquery()
+
+    # 4. Query Principal
+    # Buscamos o Objeto Produto + os 3 valores calculados
     resultados = db.session.query(
         Produto,
-        # COALESCE garante que se a média for NULL, o banco retorne 0
-        func.coalesce(func.avg(Avaliacao.nota), 0).label('media')
-    ).outerjoin(
-        Avaliacao,
-        (Avaliacao.id_produto == Produto.id) & (Avaliacao.status == 'aprovado')
-    ).group_by(
-        Produto.id
-    ).order_by(
-        Produto.id.asc()  # Boa prática: manter uma ordem fixa (ex: ID)
-    ).all()
+        func.coalesce(sq_media, 0).label('media'),
+        func.coalesce(sq_menor_preco, 0).label('preco_min'),
+        func.coalesce(sq_estoque_total, 0).label('estoque_total')
+    ).order_by(Produto.id.asc()).all()
 
     lista_final = []
 
-    for produto, media in resultados:
-        dados_produto = produto.to_dict_short()
+    for produto, media, preco_min, estoque_total in resultados:
+        # Aqui NÃO chamamos produto.to_dict_short() diretamente se ele fizer queries internas.
+        # Montamos o dicionário manualmente usando os dados que JÁ buscamos (muito mais rápido).
 
-        # O valor já vem tratado do banco, basta converter para float e arredondar
-        dados_produto['media_avaliacao'] = round(float(media), 1)
+        dados_produto = {
+            "id": produto.id,
+            "nome": produto.nome,
+            "imagem": produto.imagem,
+            "preco_a_partir_de": float(preco_min),
+            "estoque_total": int(estoque_total),
+            "media_avaliacao": round(float(media), 1),
+            "tem_variacoes": estoque_total > 0  # Flag opcional útil pro front
+        }
 
         lista_final.append(dados_produto)
 
@@ -2407,19 +2552,19 @@ def deletar_endereco(cliente_id, id):
     db.session.commit()
     return jsonify({'message': 'Endereço removido com sucesso'}), 200
 
+
 @app.route('/estoque/produtos/<int:produto_id>', methods=['GET'])
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Consultar produto por ID',
-    'description': 'Retorna os dados do produto identificado pelo ID.',
+    'summary': 'Consultar detalhes de um produto (Pai + Variações)',
+    'description': 'Retorna os dados gerais do produto, galeria de imagens e a lista de variações (SKUs) com seus respectivos preços e estoques.',
     'parameters': [
-
         {
             'name': 'produto_id',
             'in': 'path',
             'type': 'integer',
             'required': True,
-            'description': 'ID do produto'
+            'description': 'ID do produto pai'
         }
     ],
     'responses': {
@@ -2431,8 +2576,26 @@ def deletar_endereco(cliente_id, id):
                     'id': {'type': 'integer'},
                     'nome': {'type': 'string'},
                     'descricao': {'type': 'string'},
-                    'quantidade': {'type': 'integer'},
-                    'preco_unitario': {'type': 'number', 'format': 'float'}
+                    'imagem': {'type': 'string', 'description': 'URL da capa'},
+                    'especificacoes': {'type': 'object', 'description': 'JSON de dados gerais'},
+                    'galeria': {
+                        'type': 'array',
+                        'items': {'type': 'string', 'description': 'URL da imagem'}
+                    },
+                    'variacoes': {
+                        'type': 'array',
+                        'description': 'Lista de SKUs disponíveis',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'id': {'type': 'integer'},
+                                'sku': {'type': 'string'},
+                                'atributos': {'type': 'object', 'example': {'cor': 'Azul', 'tamanho': 'G'}},
+                                'preco': {'type': 'number'},
+                                'estoque': {'type': 'integer'}
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -2448,8 +2611,8 @@ def consultar_produto(produto_id):
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Atualizar produto, especificações e gerenciar galeria (Supabase)',
-    'description': 'Atualiza dados básicos, substitui capa, adiciona novas fotos à galeria ou remove fotos existentes.',
+    'summary': 'Atualizar produto e suas variações (SKUs)',
+    'description': 'Atualiza dados gerais e reconcilia variações (cria novas, atualiza existentes, deleta removidas).',
     'consumes': ['multipart/form-data'],
     'parameters': [
         {
@@ -2465,139 +2628,159 @@ def consultar_produto(produto_id):
             'type': 'integer',
             'required': True
         },
-        # Campos básicos
+        # Campos básicos do Pai
         {'name': 'nome', 'in': 'formData', 'type': 'string'},
         {'name': 'descricao', 'in': 'formData', 'type': 'string'},
-        {'name': 'quantidade', 'in': 'formData', 'type': 'integer'},
-        {'name': 'preco_unitario', 'in': 'formData', 'type': 'number'},
         {'name': 'id_categoria', 'in': 'formData', 'type': 'integer'},
-        {'name': 'especificacoes', 'in': 'formData', 'type': 'string',
-         'description': 'JSON atualizado. Ex: {"voltagem": "220v"}'},
+        {'name': 'especificacoes', 'in': 'formData', 'type': 'string', 'description': 'JSON com dados gerais.'},
 
-        # IMAGENS
+        # VARIAÇÕES (Onde a mágica acontece)
         {
-            'name': 'imagem',
-            'in': 'formData',
-            'type': 'file',
-            'description': 'Substituir a FOTO DE CAPA atual'
-        },
-        {
-            'name': 'galeria',
-            'in': 'formData',
-            'type': 'file',
-            'description': 'Adicionar NOVAS fotos à galeria (selecione várias)',
-            'allowMultiple': True
-        },
-        {
-            'name': 'imagens_remover',
+            'name': 'variacoes',
             'in': 'formData',
             'type': 'string',
-            'description': 'Lista JSON de IDs das fotos da galeria para deletar. Ex: [15, 18]'
-        }
+            'description': 'JSON LIST: [{"id": 10, "atributos": {...}, "preco": 50, "quantidade": 5}]. Se tiver ID, atualiza. Se não tiver ID, cria. Se não enviar o ID que existia antes, deleta.'
+        },
+
+        # IMAGENS
+        {'name': 'imagem', 'in': 'formData', 'type': 'file', 'description': 'Nova FOTO DE CAPA'},
+        {'name': 'galeria', 'in': 'formData', 'type': 'file', 'description': 'Adicionar fotos', 'allowMultiple': True},
+        {'name': 'imagens_remover', 'in': 'formData', 'type': 'string', 'description': 'Lista JSON de IDs para deletar'}
     ],
     'responses': {
-        200: {'description': 'Produto atualizado com sucesso'},
-        400: {'description': 'Erro de validação ou JSON inválido'},
-        404: {'description': 'Produto não encontrado'},
-        500: {'description': 'Erro no upload ou banco de dados'}
+        200: {'description': 'Produto atualizado'},
+        400: {'description': 'Erro de validação'},
+        404: {'description': 'Produto não encontrado'}
     }
 })
 def atualizar_produto(client_id, produto_id):
-    # 1. Verificação de Permissão (Mantida)
     if int(client_id) != 1:
         return jsonify({'erro': 'Esta operação requer perfil de gerencia.'}), 401
 
     produto = Produto.query.get_or_404(produto_id)
 
-    # 2. Atualização da Capa (Mantida, pois é só um arquivo)
+    # 1. Atualização da Capa (Mantido)
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
             nova_url_capa = upload_supabase(nova_capa, folder="produtos")
             if nova_url_capa:
                 produto.imagem = nova_url_capa
-            else:
-                return jsonify({'erro': 'Falha ao enviar capa'}), 500
-        else:
-            return jsonify({'erro': 'Arquivo inválido para capa'}), 400
 
-    # 3. Atualização de Campos Simples (Mais limpo)
-    # Usamos um dicionário para mapear campos e tipos para evitar repetição
-    campos = {
+    # 2. Atualização de Campos do Pai (Vitrine)
+    # ATENÇÃO: Removemos 'quantidade' e 'preco_unitario' daqui, pois agora pertencem às variações
+    campos_pai = {
         'nome': (str, 'nome'),
         'descricao': (str, 'descricao'),
-        'quantidade': (int, 'quantidade'),
-        'preco_unitario': (float, 'preco_unitario'),
         'id_categoria': (int, 'id_categoria')
     }
 
     try:
-        for campo_form, (tipo, campo_model) in campos.items():
+        for campo_form, (tipo, campo_model) in campos_pai.items():
             valor = request.form.get(campo_form)
             if valor:
                 if campo_form == 'id_categoria':
                     if not Categoria.query.get(int(valor)):
                         return jsonify({'erro': 'Categoria inválida'}), 404
                 setattr(produto, campo_model, tipo(valor))
-    except ValueError:
-        return jsonify({'erro': 'Erro de formatação nos campos numéricos'}), 400
 
-    # 4. Atualização de JSON (Especificações)
-    especificacoes_str = request.form.get('especificacoes')
-    if especificacoes_str:
-        try:
+        # Especificações Gerais
+        especificacoes_str = request.form.get('especificacoes')
+        if especificacoes_str:
             produto.especificacoes = json.loads(especificacoes_str)
+
+    except (ValueError, json.JSONDecodeError):
+        return jsonify({'erro': 'Erro de formatação nos campos básicos ou JSON'}), 400
+
+    # ==============================================================================
+    # 3. LÓGICA DE RECONCILIAÇÃO DE VARIAÇÕES (CRUD de Filhos)
+    # ==============================================================================
+    variacoes_str = request.form.get('variacoes')
+    if variacoes_str:
+        try:
+            input_variacoes = json.loads(variacoes_str)
+
+            # Mapeia as variações existentes no banco atualmente: { ID: Objeto }
+            # Isso facilita achar o que precisa ser atualizado ou deletado
+            mapa_variacoes_banco = {v.id: v for v in produto.variacoes}
+            ids_processados = set()
+
+            for var_data in input_variacoes:
+                # Validação mínima
+                if 'preco' not in var_data or 'quantidade' not in var_data:
+                    return jsonify({'erro': 'Variação incompleta (falta preço ou estoque)'}), 400
+
+                var_id = var_data.get('id')  # ID vem do frontend se for edição
+
+                if var_id and var_id in mapa_variacoes_banco:
+                    # CENÁRIO A: ATUALIZAR existente
+                    variacao_existente = mapa_variacoes_banco[var_id]
+                    variacao_existente.atributos = var_data.get('atributos', variacao_existente.atributos)
+                    variacao_existente.preco = float(var_data['preco'])
+                    variacao_existente.quantidade = int(var_data['quantidade'])
+                    variacao_existente.sku = var_data.get('sku', variacao_existente.sku)
+
+                    ids_processados.add(var_id)
+                else:
+                    # CENÁRIO B: CRIAR nova (não tem ID ou ID não existe nesse produto)
+                    nova_var = ProdutoVariacao(
+                        produto_id=produto.id,
+                        atributos=var_data['atributos'],
+                        preco=float(var_data['preco']),
+                        quantidade=int(var_data['quantidade']),
+                        sku=var_data.get('sku')
+                    )
+                    db.session.add(nova_var)
+
+            # CENÁRIO C: DELETAR removidas
+            # Se estava no banco, mas não veio no JSON de input (não está em ids_processados), deleta.
+            for id_banco, objeto_banco in mapa_variacoes_banco.items():
+                if id_banco not in ids_processados:
+                    db.session.delete(objeto_banco)
+
         except json.JSONDecodeError:
-            return jsonify({'erro': 'JSON de especificações inválido'}), 400
+            return jsonify({'erro': 'JSON de variações inválido'}), 400
+        except Exception as e:
+            return jsonify({'erro': f'Erro ao processar variações: {str(e)}'}), 400
 
     # ==============================================================================
-    # OTIMIZAÇÃO 1: Upload Paralelo da Galeria
+    # 4. GESTÃO DE IMAGENS (Sua lógica otimizada)
     # ==============================================================================
+    # Adicionar Novas (Thread Pool)
     novas_imagens_galeria = request.files.getlist('galeria')
-
     if novas_imagens_galeria:
-        # Função auxiliar para ser executada em thread
         def processar_upload(img):
             if img.filename and allowed_file(img.filename):
-                url = upload_supabase(img, folder="galeria")
-                return url if url else None
+                return upload_supabase(img, folder="galeria")
             return None
 
-        # Executa uploads simultâneos (máximo 5 por vez para não estourar conexões)
-        urls_para_salvar = []
         with ThreadPoolExecutor(max_workers=5) as executor:
             resultados = list(executor.map(processar_upload, novas_imagens_galeria))
 
-        # Adiciona ao banco apenas o que deu certo
         for url in resultados:
             if url:
                 db.session.add(ProdutoImagem(caminho=url, produto=produto))
 
-    # ==============================================================================
-    # OTIMIZAÇÃO 2: Bulk Delete (Remover Imagens em Lote)
-    # ==============================================================================
+    # Remover Antigas (Bulk Delete)
     imagens_remover_str = request.form.get('imagens_remover')
     if imagens_remover_str:
         try:
             ids_para_deletar = json.loads(imagens_remover_str)
             if isinstance(ids_para_deletar, list) and ids_para_deletar:
-                # Deleta direto no banco sem carregar objetos para a memória (Performance)
                 ProdutoImagem.query.filter(
                     ProdutoImagem.id.in_(ids_para_deletar),
                     ProdutoImagem.id_produto == produto.id
                 ).delete(synchronize_session=False)
+        except:
+            pass
 
-        except json.JSONDecodeError:
-            return jsonify({'erro': 'Formato inválido em imagens_remover.'}), 400
-
-    # 6. Commit Final
+    # 5. Commit Final
     try:
         db.session.commit()
-        # Retorna o dicionário completo (use o to_dict_full que criamos antes)
         return jsonify(produto.to_dict_full()), 200
     except Exception as e:
         db.session.rollback()
-        return jsonify({'erro': 'Erro ao atualizar produto', 'detalhes': str(e)}), 500
+        return jsonify({'erro': 'Erro ao atualizar banco de dados', 'detalhes': str(e)}), 500
 
 
 def get_bucket_path(url):
@@ -2626,10 +2809,27 @@ def get_bucket_path(url):
 @token_requerido
 @swag_from({
     'tags': ['Estoque'],
-    'summary': 'Excluir produto e remover arquivos do Supabase',
+    'summary': 'Excluir produto permanentemente',
+    'description': 'Remove o produto, todas as suas variações, registros de imagens no banco e arquivos físicos no Supabase.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'produto_id',
+            'in': 'path',
+            'type': 'integer',
+            'required': True
+        }
+    ],
     'responses': {
-        200: {'description': 'Sucesso'},
-        404: {'description': 'Produto não encontrado'}
+        200: {'description': 'Produto excluído com sucesso'},
+        404: {'description': 'Produto não encontrado'},
+        500: {'description': 'Erro interno'}
     }
 })
 def excluir_produto(client_id, produto_id):
@@ -2642,51 +2842,57 @@ def excluir_produto(client_id, produto_id):
         if not produto:
             return jsonify({'erro': 'Produto não encontrado.'}), 404
 
-        quantidade_param = request.args.get('quantidade', default=None, type=int)
+        # ==============================================================================
+        # 1. LIMPEZA DO SUPABASE (Arquivos Físicos) - Mantido
+        # ==============================================================================
+        arquivos_para_deletar = []
+        if produto.imagem:
+            path_capa = get_bucket_path(produto.imagem)
+            if path_capa: arquivos_para_deletar.append(path_capa)
 
-        # CENÁRIO 1: EXCLUSÃO TOTAL (Remove do Banco e do Supabase)
-        if quantidade_param is None or quantidade_param >= produto.quantidade:
+        if produto.imagens_galeria:
+            for foto in produto.imagens_galeria:
+                path_foto = get_bucket_path(foto.caminho)
+                if path_foto: arquivos_para_deletar.append(path_foto)
 
-            # Lista para acumular os caminhos dos arquivos a serem deletados
-            arquivos_para_deletar = []
+        if arquivos_para_deletar:
+            try:
+                supabase.storage.from_(SUPABASE_BUCKET).remove(arquivos_para_deletar)
+            except Exception as e:
+                print(f"Erro ao deletar arquivos do Supabase: {e}")
 
-            # 1. Prepara a CAPA
-            if produto.imagem:
-                path_capa = get_bucket_path(produto.imagem)
-                if path_capa:
-                    arquivos_para_deletar.append(path_capa)
+        # ==============================================================================
+        # 2. TRATAMENTO DE INTEGRIDADE (O Segredo para não dar erro)
+        # ==============================================================================
 
-            # 2. Prepara a GALERIA
-            if produto.imagens_galeria:
-                for foto in produto.imagens_galeria:
-                    path_foto = get_bucket_path(foto.caminho)
-                    if path_foto:
-                        arquivos_para_deletar.append(path_foto)
+        # A) DESVINCULAR DE COMPRAS PASSADAS (ItemCompra)
+        # Em vez de deletar o histórico (o que seria grave), apenas removemos o link do ID.
+        # O histórico visual permanece pois salvamos a 'descricao' no momento da venda.
+        db.session.query(ItemCompra).filter(
+            ItemCompra.id_produto == produto.id
+        ).update({ItemCompra.id_produto: None}, synchronize_session=False)
 
-            # 3. Executa a exclusão no Supabase (em lote)
-            if arquivos_para_deletar:
-                try:
-                    res = supabase.storage.from_(SUPABASE_BUCKET).remove(arquivos_para_deletar)
-                    print(f"Arquivos removidos do Supabase: {len(arquivos_para_deletar)}")
-                except Exception as e:
-                    print(f"Erro ao deletar arquivos do Supabase: {e}")
-                    # Não interrompe o fluxo, continua para deletar do banco
+        # B) REMOVER AVALIAÇÕES
+        # Avaliações não precisam ser mantidas se o produto sumiu.
+        db.session.query(Avaliacao).filter(
+            Avaliacao.id_produto == produto.id
+        ).delete(synchronize_session=False)
 
-            # 4. Remove do Banco de Dados
-            db.session.delete(produto)
-            mensagem = "Produto e imagens removidos com sucesso."
-
-        # CENÁRIO 2: APENAS BAIXA NO ESTOQUE
-        else:
-            produto.quantidade -= quantidade_param
-            mensagem = f"Quantidade reduzida. Novo estoque: {produto.quantidade}"
-
+        # ==============================================================================
+        # 3. EXCLUSÃO DO PRODUTO
+        # ==============================================================================
+        # Agora o produto está "livre" de amarras e pode ser deletado.
+        # Variações e ImagensGaleria somem via cascade do SQLAlchemy.
+        db.session.delete(produto)
         db.session.commit()
-        return jsonify({'mensagem': mensagem}), 200
+
+        return jsonify({'mensagem': 'Produto excluído e histórico preservado.'}), 200
 
     except Exception as e:
         db.session.rollback()
-        print(f"Erro ao excluir: {e}")
+        # Importante: Logar o erro real para debug
+        import traceback
+        traceback.print_exc()
         return jsonify({'erro': 'Erro ao processar exclusão', 'detalhes': str(e)}), 500
 
 @app.route('/uploads/<path:filename>', methods=['GET'])
@@ -2694,7 +2900,7 @@ def serve_uploads(filename):
     return send_from_directory(UPLOAD_FOLDER, filename)
 
 
-@app.route('/categoria', methods=['POST'])
+@app.route('/categorias', methods=['POST'])
 @token_requerido
 @swag_from({
     'tags': ['Categoria'],
