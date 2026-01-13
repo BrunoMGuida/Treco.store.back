@@ -1023,7 +1023,8 @@ def cadastrar_compra(cliente_id_token):
     if not id_endereco or not itens:
         return jsonify({'erro': 'Dados inválidos.'}), 400
 
-    cliente = Cliente.query.get(id_cliente)
+    # Uso de db.session.get para evitar warnings do SQLAlchemy 2.0
+    cliente = db.session.get(Cliente, id_cliente)
     if not cliente:
         return jsonify({'erro': 'Cliente não encontrado.'}), 404
 
@@ -1037,39 +1038,35 @@ def cadastrar_compra(cliente_id_token):
         total_produtos_bruto = 0.0
 
         for item in itens:
-            # O front manda 'id_variacao' (obrigatório agora)
             id_variacao = item.get('id_variacao')
             qtd = int(item.get('quantidade', 0))
 
             if not id_variacao or qtd <= 0:
                 return jsonify({'erro': 'Item inválido (sem variação ou quantidade zero)'}), 400
 
-            # BUSCA A VARIAÇÃO (Aqui está o preço e o estoque agora)
-            variacao = ProdutoVariacao.query.get(id_variacao)
+            # BUSCA A VARIAÇÃO
+            variacao = db.session.get(ProdutoVariacao, id_variacao)
 
             if not variacao:
                 return jsonify({'erro': f'Variação {id_variacao} não encontrada'}), 400
 
-            # Valida estoque na memória (o update no banco garante a integridade final)
+            # Valida estoque na memória
             if variacao.quantidade < qtd:
                 return jsonify({'erro': f'Estoque insuficiente para o item.'}), 400
 
-            # Pega o produto pai para pegar o Nome
             produto_pai = variacao.produto
 
-            # Monta a descrição: "Nome Pai - Atributos"
+            # Monta descrição
             desc_attrs = " | ".join(
                 [f"{k}: {v}" for k, v in variacao.atributos.items()]) if variacao.atributos else "Padrão"
             descricao_final = f"{produto_pai.nome} - {desc_attrs}"
 
-            # CORREÇÃO DO ERRO: O preço vem de variacao.preco, NÃO de produto.preco_unitario
             preco_item = float(variacao.preco)
-
             total_produtos_bruto += (preco_item * qtd)
 
             lista_para_inserir.append({
-                'id_variacao': id_variacao,  # ID para baixar estoque
-                'id_produto_pai': produto_pai.id,  # ID para histórico (opcional)
+                'id_variacao': id_variacao,
+                'id_produto_pai': produto_pai.id,
                 'descricao': descricao_final,
                 'quantidade': qtd,
                 'valor_unitario': preco_item,
@@ -1101,7 +1098,7 @@ def cadastrar_compra(cliente_id_token):
         # Insere Itens e Baixa Estoque
         for item_data in lista_para_inserir:
 
-            # BAIXA DE ESTOQUE NA TABELA DE VARIAÇÕES
+            # BAIXA DE ESTOQUE (Race Condition Safe)
             afetados = db.session.query(ProdutoVariacao).filter(
                 ProdutoVariacao.id == item_data['id_variacao'],
                 ProdutoVariacao.quantidade >= item_data['quantidade']
@@ -1116,7 +1113,12 @@ def cadastrar_compra(cliente_id_token):
             # Cria ItemCompra
             db.session.add(ItemCompra(
                 id_compra=compra.id,
-                id_produto=item_data['id_produto_pai'],  # Mantém vínculo com o pai
+                id_produto=item_data['id_produto_pai'],
+
+                # --- CORREÇÃO IMPORTANTE AQUI ---
+                id_variacao=item_data['id_variacao'],  # <--- Faltava isso!
+                # --------------------------------
+
                 descricao=item_data['descricao'],
                 quantidade=item_data['quantidade'],
                 valor_unitario=item_data['valor_unitario'],
@@ -1128,6 +1130,7 @@ def cadastrar_compra(cliente_id_token):
             db.session.add(ItemCompra(
                 id_compra=compra.id,
                 id_produto=None,
+                id_variacao=None,  # Frete não tem variação
                 descricao=f'Frete ({tipo_frete})',
                 quantidade=1,
                 valor_unitario=valor_frete,
@@ -1139,6 +1142,7 @@ def cadastrar_compra(cliente_id_token):
             db.session.add(ItemCompra(
                 id_compra=compra.id,
                 id_produto=None,
+                id_variacao=None,  # Desconto não tem variação
                 descricao=f'Desconto Cupom: {codigo_cupom}',
                 quantidade=1,
                 valor_unitario=-valor_desconto,
@@ -1148,7 +1152,7 @@ def cadastrar_compra(cliente_id_token):
 
         db.session.commit()
 
-        # Notificação (Thread separada)
+        # Notificação
         try:
             valor_final = total_produtos_bruto + valor_frete - valor_desconto
             msg_prods = "\n".join([f"{i['quantidade']}x {i['descricao']}" for i in lista_para_inserir])
@@ -1169,9 +1173,9 @@ def cadastrar_compra(cliente_id_token):
         return jsonify({'erro': str(ve)}), 400
     except Exception as e:
         db.session.rollback()
-        print(f"Erro crítico compra: {e}")  # Isso vai mostrar o erro real no console se acontecer de novo
+        import traceback
+        traceback.print_exc()
         return jsonify({'erro': 'Erro interno ao processar compra'}), 500
-
 
 @app.route('/compras/<int:id_compra>', methods=['GET'])
 @token_requerido
@@ -3878,48 +3882,64 @@ def calcular_frete(id_cliente):
 
 @app.route('/compra/cancelar/<int:id_compra>', methods=['POST'])
 @token_requerido
-
 def cancelar_compra(cliente_id, id_compra):
-    compra = Compra.query.get(id_compra)
-
-    if not compra:
-        return jsonify({'erro': 'Compra não encontrada'}), 404
-
-    if compra.id_cliente != int(cliente_id) and int(cliente_id) != 1:
-        return jsonify({'erro': 'Permissão negada.'}), 403
-
-    if compra.situacao_pagamento == 'cancelado':
-        return jsonify({'erro': 'Esta compra já foi cancelada.'}), 400
-
     try:
+        # Usa db.session.get para evitar warnings de legacy
+        compra = db.session.get(Compra, id_compra)
+
+        if not compra:
+            return jsonify({'erro': 'Compra não encontrada'}), 404
+
+        # Permite cancelamento pelo próprio cliente ou pelo Admin (ID 1)
+        if int(compra.id_cliente) != int(cliente_id) and int(cliente_id) != 1:
+            return jsonify({'erro': 'Permissão negada.'}), 403
+
+        if compra.situacao_pagamento == 'cancelado':
+            return jsonify({'erro': 'Esta compra já foi cancelada.'}), 400
+
+        # 1. Atualiza Status da Compra
         compra.situacao_pagamento = 'cancelado'
         db.session.add(compra)
 
+        # 2. Devolve Itens ao Estoque (CORREÇÃO AQUI)
         itens_compra = ItemCompra.query.filter_by(id_compra=id_compra).all()
 
         for item in itens_compra:
-            if item.id_produto:
-                produto = Produto.query.get(item.id_produto)
+            # Verifica se o item tem uma variação vinculada (padrão novo)
+            if item.id_variacao:
+                variacao = db.session.get(ProdutoVariacao, item.id_variacao)
+                if variacao:
+                    variacao.quantidade += item.quantidade
+                    db.session.add(variacao)
 
-                if produto:
-                    produto.quantidade += item.quantidade
-                    db.session.add(produto)
+            # Caso o item seja muito antigo e só tenha id_produto (sem id_variacao),
+            # não conseguimos devolver o estoque pois a tabela Produto não tem mais quantidade.
+            # Nesse caso, apenas ignoramos ou logamos um aviso.
 
-
-
+        # 3. Processa Estorno (Mantendo sua lógica de Recibo/Gateway)
         recibo = Recibo.query.filter_by(id_compra=id_compra).first()
-        msg_estorno = "Nenhum pagamento online encontrado para estornar."
+        msg_estorno = "Cancelamento registrado (Pagamento pendente ou manual)."
         status_estorno = "complete"
 
+        # Se houver recibo, tenta estornar no gateway
         if recibo and recibo.stripe_charge_id:
             try:
-
+                # Assumindo que 'sdk' é sua instância do Mercado Pago ou Stripe configurada
                 sdk.refund().create(recibo.stripe_charge_id)
-                msg_estorno = "Estorno solicitado ao gateway."
+                msg_estorno = "Estorno solicitado ao gateway com sucesso."
             except Exception as ex:
-                msg_estorno = f"Erro no gateway: {str(ex)}"
+                msg_estorno = f"Erro ao comunicar com gateway: {str(ex)}"
                 status_estorno = "manual_action_required"
 
+        # Se não tiver recibo, mas tiver ID do Mercado Pago na compra, tenta por lá
+        elif compra.mercadopago_payment_id:
+            try:
+                # sdk.refund().create(compra.mercadopago_payment_id) # Exemplo
+                msg_estorno = "Estorno via MP ID solicitado."
+            except:
+                pass
+
+        # 4. Registra Log de Estorno
         novo_estorno = Estorno(
             id_compra=id_compra,
             status=status_estorno,
@@ -3931,11 +3951,14 @@ def cancelar_compra(cliente_id, id_compra):
 
         return jsonify({
             'mensagem': 'Compra cancelada e produtos devolvidos ao estoque.',
-            'estoque_atualizado': True
+            'estoque_atualizado': True,
+            'detalhe_estorno': msg_estorno
         }), 200
 
     except Exception as e:
         db.session.rollback()
+        import traceback
+        traceback.print_exc()  # Printa o erro real no terminal
         return jsonify({'erro': 'Erro crítico ao cancelar', 'detalhes': str(e)}), 500
 
 

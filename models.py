@@ -166,7 +166,10 @@ class Compra(db.Model):
     def valor_total(self):
         return sum(item.quantidade * item.valor_unitario for item in self.itens)
 
+
 class ItemCompra(db.Model):
+    __tablename__ = 'item_compra'  # Garante o nome correto
+
     id = db.Column(db.Integer, primary_key=True)
     id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
     descricao = db.Column(db.String(255), nullable=False)
@@ -174,6 +177,7 @@ class ItemCompra(db.Model):
     valor_unitario = db.Column(db.Float, nullable=False)
     valor_total = db.Column(db.Float, nullable=False)
     id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
+    id_variacao = db.Column(db.Integer, db.ForeignKey('produto_variacoes.id'), nullable=True)
 
     def to_dict(self):
         return {
@@ -182,8 +186,8 @@ class ItemCompra(db.Model):
             "quantidade": self.quantidade,
             "valor_unitario": self.valor_unitario,
             "valor_total": self.valor_total,
-            # ADICIONE ESTA LINHA:
-            "id_produto": self.id_produto
+            "id_produto": self.id_produto,
+            "id_variacao": self.id_variacao  # Adicione aqui também
         }
 
 
