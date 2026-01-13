@@ -25,38 +25,81 @@ class Produto(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     nome = db.Column(db.String(100), nullable=False)
     descricao = db.Column(db.String(2500))
-    quantidade = db.Column(db.Integer, nullable=False, default=0)
-    preco_unitario = db.Column(db.Float, nullable=False)
-    imagem = db.Column(db.String(255))
+    imagem = db.Column(db.String(255))  # Imagem de capa principal
     id_categoria = db.Column(db.Integer, db.ForeignKey('categorias.id'), nullable=False)
     categoria = db.relationship('Categoria', backref='produtos')
+
+    # Especificações gerais do produto (ex: Marca, Material)
     especificacoes = db.Column(db.JSON, nullable=True)
+
+    # Relacionamento com as Variações
+    variacoes = db.relationship('ProdutoVariacao', backref='produto', cascade='all, delete-orphan', lazy='dynamic')
     imagens_galeria = db.relationship('ProdutoImagem', backref='produto', cascade='all, delete-orphan')
 
+    # NÃO guardamos mais estoque ou preço fixo aqui como coluna,
+    # mas podemos usar properties para facilitar a leitura.
+
+    @property
+    def estoque_total(self):
+        """Soma o estoque de todas as variações"""
+        return sum(v.quantidade for v in self.variacoes)
+
+    @property
+    def preco_display(self):
+        """Retorna o menor preço para exibir 'A partir de R$ X'"""
+        # Pega a variação com menor preço, ou 0 se não houver
+        min_price = db.session.query(db.func.min(ProdutoVariacao.preco)) \
+            .filter(ProdutoVariacao.produto_id == self.id).scalar()
+        return min_price if min_price else 0.0
+
     def to_dict_short(self):
-        """Usado para listagens (Rápido e Leve)"""
         return {
             "id": self.id,
             "nome": self.nome,
-            "preco": self.preco_unitario,
+            "preco_a_partir_de": self.preco_display,
             "imagem": self.imagem,
-            "estoque": self.quantidade
-            # Removemos descrição longa, especificações e galeria
+            "estoque_total": self.estoque_total,
+            "tem_variacoes": self.variacoes.count() > 0
         }
 
     def to_dict_full(self):
-        """Usado para a página de detalhes do produto (Completo)"""
         return {
             "id": self.id,
             "nome": self.nome,
             "descricao": self.descricao,
-            "quantidade": self.quantidade,
-            "preco_unitario": self.preco_unitario,
             "imagem": self.imagem,
             "id_categoria": self.id_categoria,
             "especificacoes": self.especificacoes,
-            # Aqui sim carregamos a galeria, pois é um produto só
-            "galeria": [img.caminho for img in self.imagens_galeria]
+            "galeria": [img.caminho for img in self.imagens_galeria],
+            # Lista as variações disponíveis para o frontend montar os seletores
+            "variacoes": [v.to_dict() for v in self.variacoes]
+        }
+
+
+class ProdutoVariacao(db.Model):
+    __tablename__ = 'produto_variacoes'
+
+    id = db.Column(db.Integer, primary_key=True)
+    produto_id = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
+
+    # Aqui está o segredo: Um JSON para guardar qualquer tipo de variação
+    # Exemplo: {"cor": "Azul", "tamanho": "G"} ou {"voltagem": "220V"}
+    atributos = db.Column(db.JSON, nullable=False)
+
+    # Preço e Estoque são específicos desta variação
+    preco = db.Column(db.Float, nullable=False)
+    quantidade = db.Column(db.Integer, nullable=False, default=0)
+
+    # Opcional: SKU (código único de estoque)
+    sku = db.Column(db.String(50), unique=True, nullable=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "atributos": self.atributos,  # Frontend usa isso para criar os botões/selects
+            "preco": self.preco,
+            "estoque": self.quantidade,
+            "sku": self.sku
         }
 
 class ProdutoImagem(db.Model):
@@ -123,7 +166,10 @@ class Compra(db.Model):
     def valor_total(self):
         return sum(item.quantidade * item.valor_unitario for item in self.itens)
 
+
 class ItemCompra(db.Model):
+    __tablename__ = 'item_compra'  # Garante o nome correto
+
     id = db.Column(db.Integer, primary_key=True)
     id_compra = db.Column(db.Integer, db.ForeignKey('compra.id'), nullable=False)
     descricao = db.Column(db.String(255), nullable=False)
@@ -131,6 +177,7 @@ class ItemCompra(db.Model):
     valor_unitario = db.Column(db.Float, nullable=False)
     valor_total = db.Column(db.Float, nullable=False)
     id_produto = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=True)
+    id_variacao = db.Column(db.Integer, db.ForeignKey('produto_variacoes.id'), nullable=True)
 
     def to_dict(self):
         return {
@@ -139,8 +186,8 @@ class ItemCompra(db.Model):
             "quantidade": self.quantidade,
             "valor_unitario": self.valor_unitario,
             "valor_total": self.valor_total,
-            # ADICIONE ESTA LINHA:
-            "id_produto": self.id_produto
+            "id_produto": self.id_produto,
+            "id_variacao": self.id_variacao  # Adicione aqui também
         }
 
 
