@@ -2663,7 +2663,7 @@ def atualizar_produto(client_id, produto_id):
 
     produto = Produto.query.get_or_404(produto_id)
 
-    # 1. Atualização da Capa (Mantido)
+    # 1. Atualização da Capa
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
@@ -2671,8 +2671,7 @@ def atualizar_produto(client_id, produto_id):
             if nova_url_capa:
                 produto.imagem = nova_url_capa
 
-    # 2. Atualização de Campos do Pai (Vitrine)
-    # ATENÇÃO: Removemos 'quantidade' e 'preco_unitario' daqui, pois agora pertencem às variações
+    # 2. Atualização de Campos do Pai
     campos_pai = {
         'nome': (str, 'nome'),
         'descricao': (str, 'descricao'),
@@ -2688,7 +2687,6 @@ def atualizar_produto(client_id, produto_id):
                         return jsonify({'erro': 'Categoria inválida'}), 404
                 setattr(produto, campo_model, tipo(valor))
 
-        # Especificações Gerais
         especificacoes_str = request.form.get('especificacoes')
         if especificacoes_str:
             produto.especificacoes = json.loads(especificacoes_str)
@@ -2697,15 +2695,12 @@ def atualizar_produto(client_id, produto_id):
         return jsonify({'erro': 'Erro de formatação nos campos básicos ou JSON'}), 400
 
     # ==============================================================================
-    # 3. LÓGICA DE RECONCILIAÇÃO DE VARIAÇÕES (CRUD de Filhos)
+    # 3. LÓGICA DE RECONCILIAÇÃO DE VARIAÇÕES (CRUD de Filhos - BLINDADO)
     # ==============================================================================
     variacoes_str = request.form.get('variacoes')
     if variacoes_str:
         try:
             input_variacoes = json.loads(variacoes_str)
-
-            # Mapeia as variações existentes no banco atualmente: { ID: Objeto }
-            # Isso facilita achar o que precisa ser atualizado ou deletado
             mapa_variacoes_banco = {v.id: v for v in produto.variacoes}
             ids_processados = set()
 
@@ -2714,8 +2709,17 @@ def atualizar_produto(client_id, produto_id):
                 if 'preco' not in var_data or 'quantidade' not in var_data:
                     return jsonify({'erro': 'Variação incompleta (falta preço ou estoque)'}), 400
 
-                var_id = var_data.get('id')  # ID vem do frontend se for edição
+                # --- CORREÇÃO 1: Conversão segura de ID (Evita erro de Duplicação) ---
+                raw_id = var_data.get('id')
+                var_id = None
 
+                if raw_id is not None:
+                    try:
+                        var_id = int(raw_id)
+                    except (ValueError, TypeError):
+                        var_id = None  # Se vier lixo ou string vazia, trata como novo
+
+                # Agora comparamos Inteiro com Inteiro
                 if var_id and var_id in mapa_variacoes_banco:
                     # CENÁRIO A: ATUALIZAR existente
                     variacao_existente = mapa_variacoes_banco[var_id]
@@ -2726,7 +2730,7 @@ def atualizar_produto(client_id, produto_id):
 
                     ids_processados.add(var_id)
                 else:
-                    # CENÁRIO B: CRIAR nova (não tem ID ou ID não existe nesse produto)
+                    # CENÁRIO B: CRIAR nova
                     nova_var = ProdutoVariacao(
                         produto_id=produto.id,
                         atributos=var_data['atributos'],
@@ -2736,16 +2740,32 @@ def atualizar_produto(client_id, produto_id):
                     )
                     db.session.add(nova_var)
 
-            # CENÁRIO C: DELETAR removidas
-            # Se estava no banco, mas não veio no JSON de input (não está em ids_processados), deleta.
+            # CENÁRIO C: "REMOVER" (Soft Delete / Zerar Estoque)
+            # --- CORREÇÃO 2: Evita erro de Foreign Key ---
             for id_banco, objeto_banco in mapa_variacoes_banco.items():
                 if id_banco not in ids_processados:
-                    db.session.delete(objeto_banco)
+                    # NÃO DELETAMOS. Apenas zeramos o estoque para impedir vendas futuras.
+                    # Isso mantém o histórico de vendas intacto.
+                    objeto_banco.quantidade = 0
+
+                    # Se você criou a coluna 'ativo' sugerida anteriormente, descomente:
+                    # objeto_banco.ativo = False
+
+                    # db.session.delete(objeto_banco) <--- ISSO FOI REMOVIDO
+
+            db.session.commit()  # Não esqueça do commit!
+            return jsonify({'mensagem': 'Produto atualizado com sucesso!'}), 200
 
         except json.JSONDecodeError:
+            db.session.rollback()
             return jsonify({'erro': 'JSON de variações inválido'}), 400
         except Exception as e:
-            return jsonify({'erro': f'Erro ao processar variações: {str(e)}'}), 400
+            db.session.rollback()
+            return jsonify({'erro': f'Erro ao processar: {str(e)}'}), 500
+
+    # Commit caso não tenha entrado no if das variações mas alterou o pai
+    db.session.commit()
+    return jsonify({'mensagem': 'Produto atualizado com sucesso!'}), 200
 
     # ==============================================================================
     # 4. GESTÃO DE IMAGENS (Sua lógica otimizada)
