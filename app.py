@@ -2306,7 +2306,7 @@ def listar_produtos():
         func.coalesce(sq_media, 0).label('media'),
         func.coalesce(sq_menor_preco, 0).label('preco_min'),
         func.coalesce(sq_estoque_total, 0).label('estoque_total')
-    ).order_by(Produto.id.asc()).all()
+    ).order_by(func.random()).all()
 
     lista_final = []
 
