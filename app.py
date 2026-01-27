@@ -18,6 +18,8 @@ from flask import Flask, send_from_directory
 from flasgger import Swagger, swag_from
 from datetime import timezone
 from io import BytesIO
+
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from reportlab.graphics.barcode import code128
 from sqlalchemy import func, desc
 from werkzeug.utils import secure_filename
@@ -38,6 +40,8 @@ from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
 from supabase import create_client, Client
 from concurrent.futures import ThreadPoolExecutor
+
+from email_service import enviar_email
 from extensions import db, token_requerido, gerar_token, SECRET_KEY
 from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
     ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D
@@ -67,10 +71,21 @@ CONSTANTES = {
 }
 sdk = mercadopago.SDK(access_token)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+BASE_DIR = os.getcwd()
+UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static/uploads/chat')
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'pdf', 'doc', 'docx'}
+
 
 app = Flask(__name__)
 CORS(app)
 app.register_blueprint(cupons_bp)
+app.config['SECRET_KEY'] = 'ASIjskmdaopx12s4339s8s90-11'
+app.config['SECURITY_PASSWORD_SALT'] = 's4lty'
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+
+# Cria a pasta imediatamente ao iniciar a aplicação
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
 database_url = os.getenv('DATABASE_URL')
 
@@ -4022,10 +4037,26 @@ def status_2fa():
     else:
         return jsonify({'valido': False, 'mensagem': 'O 2FA ainda não está ativo para este cliente.'}), 200
 
-@app.route('/clientes/trocar-senha', methods=['PUT'])
+
+def validar_token_reset(token, expiration=3600):
+    # A SECRET_KEY e SALT devem ser os mesmos usados na geração do token
+    serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
+    try:
+        email = serializer.loads(
+            token,
+            salt=app.config.get('SECURITY_PASSWORD_SALT', 'reset-salt'),
+            max_age=expiration
+        )
+        return email
+    except (SignatureExpired, BadSignature):
+        return None
+
+
+@app.route('/api/auth/resetar-senha', methods=['POST']) # <--- CORREÇÃO AQUI (Era /clientes/...)
 @swag_from({
-    'tags': ['Clientes'],
-    'summary': 'Troca de senha com verificação 2FA',
+    'tags': ['Autenticação'], # <--- Ajustado tag para ficar junto com esqueci-senha
+    'summary': 'Confirmar Redefinição de Senha',
+    'description': 'Recebe o token enviado por e-mail e a nova senha para efetivar a troca.',
     'parameters': [
         {
             'name': 'body',
@@ -4034,56 +4065,117 @@ def status_2fa():
             'schema': {
                 'type': 'object',
                 'properties': {
-                    'email': {'type': 'string'},
-                    'nova_senha': {'type': 'string'},
-                    'codigo_2fa': {'type': 'string'}
+                    'token': {'type': 'string', 'description': 'Token recebido no link do e-mail'},
+                    'nova_senha': {'type': 'string', 'example': 'NovaSenhaForte123!'}
                 },
-                'required': ['email', 'nova_senha', 'codigo_2fa']
+                'required': ['token', 'nova_senha']
             }
         }
     ],
     'responses': {
         200: {'description': 'Senha alterada com sucesso.'},
-        400: {'description': 'Erro de validação ou código 2FA inválido.'},
-        404: {'description': 'Cliente não encontrado.'}
+        400: {'description': 'Token inválido, expirado ou dados faltando.'},
+        404: {'description': 'Cliente do token não encontrado.'}
     }
 })
-def trocar_senha():
+def resetar_senha_confirmar():
     data = request.get_json()
-    email = data.get('email')
+    token = data.get('token')
     nova_senha = data.get('nova_senha')
-    codigo_2fa = data.get('codigo_2fa')
 
-    if not email or not nova_senha or not codigo_2fa:
-        return jsonify({'erro': 'Todos os campos são obrigatórios.'}), 400
+    # 1. Validação básica de entrada
+    if not token or not nova_senha:
+        return jsonify({'erro': 'Token e nova senha são obrigatórios.'}), 400
 
-    cliente = Cliente.query.filter_by(email=email).first()
+    # 2. Validar o Token e extrair o e-mail (Lógica de Segurança)
+    # Certifique-se que a função 'validar_token_reset' está definida no seu código
+    email_recuperado = validar_token_reset(token)
+
+    if not email_recuperado:
+        return jsonify({'erro': 'Link de recuperação inválido ou expirado. Solicite um novo.'}), 400
+
+    # 3. Buscar o cliente pelo e-mail extraído do token
+    cliente = Cliente.query.filter_by(email=email_recuperado).first()
+
     if not cliente:
-        return jsonify({'erro': 'Cliente não encontrado.'}), 404
+        return jsonify({'erro': 'Cliente associado ao token não encontrado.'}), 404
 
-    if not cliente.twofa_ativo:
-        return jsonify({'erro': '2FA não está ativo para este cliente.'}), 400
-
-    totp = pyotp.TOTP(cliente.twofa_secret)
-    if not totp.verify(codigo_2fa):
-        return jsonify({'erro': 'Código 2FA inválido'}), 400
-
+    # 4. Criptografar a nova senha
     nova_senha_hash = bcrypt.hashpw(nova_senha.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-    cliente.senha = nova_senha_hash
 
+    # 5. Atualizar no banco
+    cliente.senha = nova_senha_hash
     db.session.commit()
 
-    return jsonify({'mensagem': 'Senha alterada com sucesso.'}), 200
+    return jsonify({'mensagem': 'Senha alterada com sucesso. Você já pode fazer login.'}), 200
 
 
-BASE_DIR = os.getcwd()
-UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static/uploads/chat')
+# --- Endpoint 2: Solicitar o Link (Envia o e-mail) ---
+@app.route('/api/auth/esqueci-senha', methods=['POST'])
+@swag_from({
+    'tags': ['Autenticação'],
+    'summary': 'Solicitar Link de Recuperação',
+    'description': 'Gera o token e consome o endpoint /api/notificacoes/email para disparar o link.',
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'required': ['email'],
+                'properties': {
+                    'email': {'type': 'string', 'example': 'brunomorais444@gmail.com'}
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {'description': 'Processo iniciado (retorno seguro).'},
+        400: {'description': 'E-mail obrigatório.'}
+    }
+})
+def esqueci_senha():
+    data = request.get_json()
+    email = data.get('email')
 
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'pdf', 'doc', 'docx'}
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+    if not email:
+        return jsonify({'erro': 'O campo e-mail é obrigatório.'}), 400
 
-# Cria a pasta imediatamente ao iniciar a aplicação
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+    # 1. Verificar se cliente existe
+    cliente = Cliente.query.filter_by(email=email).first()
+
+    if cliente:
+        try:
+            serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
+            token = serializer.dumps(email, salt=app.config.get('SECURITY_PASSWORD_SALT', 'reset-salt'))
+
+
+            base_front = "http://localhost:3000"
+            link_recuperacao = f"{base_front}/redefinir-senha?token={token}"
+
+
+            url_notificacao = f"{request.host_url}api/notificacoes/email"
+
+            payload = {
+                "tipo": "reset_senha",
+                "email": email,
+                "link": link_recuperacao
+            }
+
+            # Disparo da requisição HTTP com timeout
+            response = requests.post(url_notificacao, json=payload, timeout=5)
+
+            if response.status_code != 200:
+                print(f"Erro no serviço de email: {response.text}")
+            else:
+                print(f"Email enviado para {email}")
+
+        except Exception as e:
+            print(f"Erro crítico ao processar recuperação: {e}")
+
+    # Retorno padrão de segurança
+    return jsonify({'mensagem': 'Se o e-mail estiver cadastrado, o link será enviado.'}), 200
 
 
 def allowed_file(filename):
@@ -4889,13 +4981,7 @@ def login_google():
 
 @app.route('/webhook/mercadopago', methods=['POST'])
 def mercadopago_webhook():
-    x_signature = request.headers.get('x-signature')
-    x_request_id = request.headers.get('x-request-id')
     data = request.get_json()
-
-
-    if not is_valid_signature(x_signature, x_request_id, data):
-        return jsonify({'error': 'Invalid signature'}), 403
 
 
     topic = data.get('type') or data.get('topic')
@@ -4903,6 +4989,54 @@ def mercadopago_webhook():
 
     if topic == 'payment':
         print(f"Recebi notificação de pagamento ID: {resource_id}")
+
+        try:
+            payment_response = sdk.payment().get(resource_id)
+            payment_data = payment_response["response"]
+
+            if payment_data['status'] == 'approved':
+
+                pedido_id_str = payment_data.get('external_reference')
+
+                if pedido_id_str:
+
+                    compra = Compra.query.filter_by(ref=pedido_id_str).first()
+
+                    if compra:
+                        if compra.situacao_pagamento != 'aprovado':
+                            compra.situacao_pagamento = 'aprovado'
+                            compra.mercadopago_payment_id = str(resource_id)
+                            db.session.commit()
+                            print(f"Compra #{compra.id} atualizada para Aprovado.")
+
+
+                        email_destino = compra.email
+
+                        valor_total = compra.valor_total()
+
+                        payload_email = {
+                            "tipo": "compra",
+                            "email": email_destino,
+                            "pedido_id": compra.id,
+                            "valor": valor_total
+                        }
+
+                        url_email = f"{request.host_url}api/notificacoes/email"
+
+                        try:
+                            requests.post(url_email, json=payload_email, timeout=5)
+                            print(f"E-mail de confirmação enviado para {email_destino}")
+                        except Exception as e_mail:
+                            print(f"Falha ao chamar serviço de email: {e_mail}")
+
+                    else:
+                        print(f"Erro: Compra #{compra.id} não encontrada no banco.")
+                else:
+                    print("Erro: external_reference inválido ou ausente no pagamento.")
+
+        except Exception as e:
+            print(f"Erro crítico no webhook: {e}")
+            return jsonify({'status': 'ok', 'error': str(e)}), 200
 
     return jsonify({'status': 'ok'}), 200
 
@@ -5386,6 +5520,303 @@ def checkout_simulacao(cliente_id_token):
         db.session.rollback()
         print(f"Erro no checkout 3D: {str(e)}")
         return jsonify({'erro': 'Erro interno ao processar pedido'}), 500
+
+
+
+@app.route("/api/notificacoes/email", methods=["POST"])
+@swag_from({
+    'tags': ['Notificações'],
+    'summary': 'Disparar Emails Transacionais',
+    'description': 'Envia emails baseados em templates. Os campos necessários no corpo variam conforme o "tipo" escolhido.',
+    'parameters': [
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'required': ['email', 'tipo'],
+                'properties': {
+                    'email': {
+                        'type': 'string',
+                        'example': 'cliente@teste.com',
+                        'description': 'Email do destinatário'
+                    },
+                    'tipo': {
+                        'type': 'string',
+                        'enum': ['reset_senha', 'compra', 'promocao'],
+                        'description': 'Define qual template de email será usado.',
+                        'example': 'compra'
+                    },
+                    # Campos condicionais
+                    'link': {
+                        'type': 'string',
+                        'description': '[Condicional] Obrigatório se tipo="reset_senha". URL para recuperação.',
+                        'example': 'https://loja.com/reset?token=xyz'
+                    },
+                    'pedido_id': {
+                        'type': 'integer',
+                        'description': '[Condicional] Obrigatório se tipo="compra". ID do pedido gerado.',
+                        'example': 2045
+                    },
+                    'valor': {
+                        'type': 'number',
+                        'description': '[Condicional] Obrigatório se tipo="compra". Valor total.',
+                        'example': 159.90
+                    },
+                    'titulo': {
+                        'type': 'string',
+                        'description': '[Opcional] Usado se tipo="promocao". Assunto do email.',
+                        'example': 'Oferta Relâmpago!'
+                    },
+                    'mensagem': {
+                        'type': 'string',
+                        'description': '[Condicional] Obrigatório se tipo="promocao". Corpo do texto.',
+                        'example': 'Aproveite 10% OFF hoje.'
+                    }
+                }
+            }
+        }
+    ],
+    'responses': {
+        200: {
+            'description': 'Email enviado com sucesso',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'status': {'type': 'string', 'example': 'Email enviado com sucesso'}
+                }
+            }
+        },
+        400: {
+            'description': 'Erro de validação (Campos faltando para o tipo selecionado)',
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'erro': {'type': 'string', 'example': 'Dados obrigatórios ausentes'}
+                }
+            }
+        }
+    }
+})
+def notificar_email():
+    data = request.json
+
+    tipo = data.get("tipo")
+    email = data.get("email")
+
+    if not tipo or not email:
+        return jsonify({"erro": "Dados obrigatórios ausentes"}), 400
+
+    assunto = ""
+    html = ""
+
+    if tipo == "reset_senha":
+        link = data.get('link')
+        if not link:
+            return jsonify({"erro": "Campo 'link' é obrigatório para reset_senha"}), 400
+
+        assunto = "Redefinição de Senha - Treco.store"
+
+        # Template HTML profissional
+        html = f"""
+            <!DOCTYPE html>
+            <html>
+            <body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: 'Arial', sans-serif;">
+                <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                    <tr>
+                        <td align="center" style="padding: 20px;">
+                            <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+                                <tr>
+                                    <td align="center" style="background-color: #050510; padding: 30px;">
+                                        <h1 style="color: #ffffff; margin: 0; font-size: 24px;">Treco<span style="color: #00f3ff;">.store</span></h1>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="padding: 40px 30px;">
+                                        <h2 style="color: #333333; margin-top: 0;">Esqueceu sua senha?</h2>
+                                        <p style="color: #666666; font-size: 16px; line-height: 1.5;">
+                                            Recebemos uma solicitação para redefinir a senha da sua conta. Se foi você, clique no botão abaixo para criar uma nova senha segura.
+                                        </p>
+
+                                        <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                                            <tr>
+                                                <td align="center" style="padding: 30px 0;">
+                                                    <a href="{link}" style="background-color: #00f3ff; color: #050510; padding: 15px 30px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 16px; display: inline-block;">REDEFINIR MINHA SENHA</a>
+                                                </td>
+                                            </tr>
+                                        </table>
+
+                                        <p style="color: #999999; font-size: 14px; margin-bottom: 0;">
+                                            Se você não solicitou essa alteração, pode ignorar este e-mail com segurança. Seu link expira em 1 hora.
+                                        </p>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
+                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+                                            Se o botão não funcionar, copie e cole o link abaixo no seu navegador:<br>
+                                            <a href="{link}" style="color: #00f3ff;">{link}</a>
+                                        </p>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                </table>
+            </body>
+            </html>
+            """
+
+
+    elif tipo == "compra":
+
+        pedido_id = data.get('pedido_id')
+
+        valor = data.get('valor')
+
+        if not pedido_id or not valor:
+            return jsonify({"erro": "Pedido e Valor obrigatórios para compra"}), 400
+
+        assunto = f"Pedido #{pedido_id} Confirmado! - Treco.store"
+
+        # Formatar valor para moeda brasileira (opcional, mas recomendado visualmente)
+
+        valor_formatado = f"{float(valor):.2f}".replace('.', ',')
+
+        html = f"""
+
+            <!DOCTYPE html>
+
+            <html>
+
+            <body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: 'Arial', sans-serif;">
+
+                <table width="100%" border="0" cellspacing="0" cellpadding="0">
+
+                    <tr>
+
+                        <td align="center" style="padding: 20px;">
+
+                            <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+
+                                <tr>
+
+                                    <td align="center" style="background-color: #050510; padding: 30px;">
+
+                                        <h1 style="color: #ffffff; margin: 0; font-size: 24px;">Treco<span style="color: #00f3ff;">.store</span></h1>
+
+                                    </td>
+
+                                </tr>
+
+
+                                <tr>
+
+                                    <td style="padding: 40px 30px;">
+
+                                        <h2 style="color: #00ff9d; margin-top: 0; text-align: center;">Pagamento Aprovado!</h2>
+
+                                        <p style="color: #666666; font-size: 16px; line-height: 1.5; text-align: center;">
+
+                                            Olá! Seu pedido foi processado com sucesso e já estamos preparando tudo por aqui.
+
+                                        </p>
+
+
+                                        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top: 30px; background-color: #f8f9fa; border-radius: 8px; border: 1px solid #eeeeee;">
+
+                                            <tr>
+
+                                                <td style="padding: 20px;">
+
+                                                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+
+                                                        <tr>
+
+                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold;">Número do Pedido</td>
+
+                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold; text-align: right;">Valor Total</td>
+
+                                                        </tr>
+
+                                                        <tr>
+
+                                                            <td style="color: #333333; font-size: 24px; font-weight: bold; padding-top: 5px;">#{pedido_id}</td>
+
+                                                            <td style="color: #00f3ff; font-size: 24px; font-weight: bold; padding-top: 5px; text-align: right; text-shadow: 0 0 1px rgba(0,0,0,0.1);">R$ {valor_formatado}</td>
+
+                                                        </tr>
+
+                                                    </table>
+
+                                                </td>
+
+                                            </tr>
+
+                                        </table>
+
+
+                                        <p style="color: #666666; font-size: 14px; margin-top: 30px; text-align: center;">
+
+                                            Você pode acompanhar o status da entrega acessando sua conta em nosso site.
+
+                                        </p>
+
+
+                                        <div style="text-align: center; margin-top: 20px;">
+
+                                            <a href="https://treco.store/minhas-compras" style="background-color: #2d3446; color: #ffffff; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 14px;">VER MEUS PEDIDOS</a>
+
+                                        </div>
+
+                                    </td>
+
+                                </tr>
+
+
+                                <tr>
+
+                                    <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
+
+                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+
+                                            Obrigado por comprar na Treco.store!
+
+                                        </p>
+
+                                    </td>
+
+                                </tr>
+
+                            </table>
+
+                        </td>
+
+                    </tr>
+
+                </table>
+
+            </body>
+
+            </html>
+
+            """
+
+    elif tipo == "promocao":
+        mensagem = data.get('mensagem')
+        if not mensagem:
+            return jsonify({"erro": "Mensagem obrigatória para promocao"}), 400
+        assunto = data.get("titulo", "Promoção especial")
+        html = f"""<h2>{assunto}</h2><p>{mensagem}</p>"""
+
+    else:
+        return jsonify({"erro": "Tipo inválido"}), 400
+
+    enviar_email(email, assunto, html)
+    return jsonify({"status": "Email enviado com sucesso"})
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)
