@@ -967,7 +967,7 @@ def enviar_compra_discord(compra):
         }
 
         # URL do seu Webhook (Recomendo mover para config.json ou .env por segurança)
-        webhook_url = 'https://discord.com/api/webhooks/1458987024370635027/MJUxLlza28Bsxh_npG_oFgfBNT1GOZUhZ6NFZv4I7KabGEMv5a2E89KtdYKtEh_dpnbm'
+        webhook_url = 'https://discord.com/api/webhooks/1465573394513920003/AO5VffSGSuJuSXq6Sih5_dBouCDP5wtXs3vaeQGT5sWLHvYrPNlBbEBhGgDFr5CaYQxA'
 
         response = requests.post(webhook_url, json=payload, timeout=3)
 
