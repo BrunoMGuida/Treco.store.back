@@ -5,7 +5,7 @@ import os
 import threading
 import uuid
 
-import jwt
+from datetime import datetime
 import pyotp
 import qrcode
 import time
@@ -18,7 +18,6 @@ from flask import Flask, send_from_directory
 from flasgger import Swagger, swag_from
 from datetime import timezone
 from io import BytesIO
-from flask import request, current_app
 from reportlab.graphics.barcode import code128
 from sqlalchemy import func, desc
 from werkzeug.utils import secure_filename
@@ -28,7 +27,7 @@ import random
 from reportlab.lib.units import  mm
 import io
 import requests as http_request
-from flask import send_file, jsonify
+from flask import send_file
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -41,7 +40,7 @@ from supabase import create_client, Client
 from concurrent.futures import ThreadPoolExecutor
 from extensions import db, token_requerido, gerar_token, SECRET_KEY
 from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
-    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao
+    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -54,7 +53,18 @@ MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET")
+CONSTANTES = {
+    "ENERGIA_PRECO_KWH": 0.92,
+    "MAQUINA_POTENCIA_W": 330,
+    "MAQUINA_VALOR": 3500,
+    "MAQUINA_VIDA_UTIL_HORAS": 6000,
+    "TAXA_FALHA": 0.30,
 
+    "PRECO_FILAMENTO_KG": 100.00,
+    "TEMPO_POS_PROC_PADRAO": 2,
+    "CUSTO_HORA_OPERADOR": 10,
+    "MARGEM_LUCRO": 60
+}
 sdk = mercadopago.SDK(access_token)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -3052,7 +3062,11 @@ def excluir_categoria(client_id, id_categoria):
 })
 def listar_categorias():
     try:
-        categorias = Categoria.query.all()
+        # --- ALTERAÇÃO AQUI ---
+        # Usa .filter() para excluir a categoria 99 antes do .all()
+        categorias = Categoria.query.filter(Categoria.id != 99).all()
+        # ----------------------
+
         resultado = [
             {
                 'id': categoria.id,
@@ -3064,9 +3078,10 @@ def listar_categorias():
             for categoria in categorias
         ]
         return jsonify(resultado), 200
+
     except Exception as e:
-        current_app.logger.error(f'Erro ao buscar categorias: {str(e)}')
-        return jsonify({'erro': 'Erro ao buscar categorias', 'detalhe': str(e)}), 500
+        print(f'Erro categorias: {str(e)}')
+        return jsonify({'erro': 'Erro ao buscar categorias'}), 500
 
 
 @app.route('/categoria/<int:id_categoria>', methods=['GET'])
@@ -4635,7 +4650,7 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
 @swag_from({
     'tags': ['Destaques'],
     'summary': 'Retorna os 5 produtos mais vendidos',
-    'description': 'Consulta o histórico de itens comprados e retorna os produtos com maior volume de vendas, incluindo a média de avaliações.',
+    'description': 'Consulta o histórico, ignora serviços (Cat 99) e retorna os top 5 produtos.',
     'responses': {
         200: {
             'description': 'Lista dos top 5 produtos',
@@ -4649,7 +4664,7 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
                         'preco': {'type': 'number'},
                         'imagem': {'type': 'string'},
                         'estoque': {'type': 'integer'},
-                        'media_avaliacao': {'type': 'number', 'example': 4.8} # Novo campo
+                        'media_avaliacao': {'type': 'number'}
                     }
                 }
             }
@@ -4658,12 +4673,16 @@ def obter_tipo_frete_compra(usuario_id, id_compra):
 })
 def obter_produtos_mais_vendidos():
     try:
-        # 1. Busca os IDs dos campeões de vendas
+        # 1. Busca os IDs dos campeões de vendas (COM FILTRO DE CATEGORIA)
+        # Precisamos do JOIN para ler a categoria do produto
         top_vendas_query = db.session.query(
             ItemCompra.id_produto,
             func.sum(ItemCompra.quantidade).label('total_vendido')
+        ).join(
+            Produto, Produto.id == ItemCompra.id_produto  # <--- JOIN ADICIONADO
         ).filter(
-            ItemCompra.id_produto.isnot(None)
+            ItemCompra.id_produto.isnot(None),
+            Produto.id_categoria != 99  # <--- FILTRO ADICIONADO (Ignora Cat 99)
         ).group_by(
             ItemCompra.id_produto
         ).order_by(
@@ -4672,22 +4691,23 @@ def obter_produtos_mais_vendidos():
 
         lista_produtos = []
 
-        # 2. Para cada ID, busca os dados do produto E calcula a média
+        # 2. Monta a lista final
         for item in top_vendas_query:
-            produto = Produto.query.get(item.id_produto)
+            # Recupera o objeto Produto completo
+            produto = db.session.get(Produto, item.id_produto)
 
             if produto:
-                # Transforma em dicionário básico
+                # Transforma em dicionário
                 produto_dict = produto.to_dict_short()
 
-                # --- NOVO: Calcula a média de avaliações deste produto ---
+                # --- Calcula média de avaliações ---
                 media_nota = db.session.query(func.avg(Avaliacao.nota))\
                     .filter(
                         Avaliacao.id_produto == produto.id,
-                        Avaliacao.status == 'aprovado'
+                        Avaliacao.status == 'aprovado' # Só conta avaliações moderadas
                     ).scalar()
 
-                # Adiciona ao dicionário (se for None, assume 0.0)
+                # Adiciona ao dicionário
                 produto_dict['media_avaliacao'] = round(float(media_nota or 0), 1)
 
                 lista_produtos.append(produto_dict)
@@ -4695,9 +4715,11 @@ def obter_produtos_mais_vendidos():
         return jsonify(lista_produtos), 200
 
     except Exception as e:
-        return jsonify({'erro': 'Erro ao buscar produtos mais vendidos', 'detalhes': str(e)}), 500
+        # Log para debug
+        print(f"Erro Top Vendas: {e}")
+        return jsonify({'erro': 'Erro ao buscar produtos mais vendidos'}), 500
 
-@app.route('/pagamento/teste/aprovar', methods=['POST'])
+#@app.route('/pagamento/teste/aprovar', methods=['POST'])
 @swag_from({
     'tags': ['Pagamento - Teste'],
     'summary': 'Simula aprovação de pagamento em ambiente de teste',
@@ -5060,6 +5082,314 @@ def listar_avaliacoes_produto(id_produto):
         "avaliacoes": [av.to_dict() for av in avaliacoes]
     })
 
+
+def calcular_matematica(dados):
+    """Realiza o cálculo financeiro blindado."""
+    tempo_imp_horas = float(dados.get('tempo_impressao_horas', 0))
+    peso_gramas = float(dados.get('peso_gramas', 0))
+
+    # Cálculos
+    custo_material = ((peso_gramas / 1000) * CONSTANTES["PRECO_FILAMENTO_KG"]) * (1 + CONSTANTES["TAXA_FALHA"])
+
+    custo_energia = ((CONSTANTES["MAQUINA_POTENCIA_W"] / 1000) * tempo_imp_horas) * CONSTANTES["ENERGIA_PRECO_KWH"]
+    custo_depreciacao = (CONSTANTES["MAQUINA_VALOR"] / CONSTANTES["MAQUINA_VIDA_UTIL_HORAS"]) * tempo_imp_horas
+    custo_operacional_maquina = custo_energia + custo_depreciacao
+
+    custo_pos_processamento = CONSTANTES["TEMPO_POS_PROC_PADRAO"] * CONSTANTES["CUSTO_HORA_OPERADOR"]
+
+    custo_total_producao = custo_material + custo_operacional_maquina + custo_pos_processamento
+
+    preco_venda = custo_total_producao * (1 + (CONSTANTES["MARGEM_LUCRO"] / 100))
+
+    return {
+        "insumos": round(custo_material, 2),
+        "custo_maquina": round(custo_operacional_maquina, 2),
+        "acabamento": round(custo_pos_processamento, 2),
+        "total_custo": round(custo_total_producao, 2),
+        "preco_final": round(preco_venda, 2)
+    }
+
+
+
+def gerar_numero_proposta():
+    ano = datetime.now().year
+    aleatorio = random.randint(100000, 999999)
+    return int(f"{ano}{aleatorio}")
+
+
+# --- 2. ENDPOINT DA ROTA (COM DECORATORS) ---
+@app.route('/api/v1/orcamento', methods=['POST'])
+@token_requerido  # Este decorator injeta o 'cliente_id_token'
+@swag_from({
+    'tags': ['Motor 3D'],
+    'summary': 'Gera e Salva Orçamento 3D',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'tempo_impressao_horas': {'type': 'number', 'example': 5.5},
+                    'peso_gramas': {'type': 'number', 'example': 150.0}
+                },
+                'required': ['tempo_impressao_horas', 'peso_gramas']
+            }
+        }
+    ],
+    'responses': {
+        '201': {'description': 'Orçamento criado.'}
+    }
+})
+def gerar_orcamento(cliente_id_token):  # Recebe o argumento do @token_requerido
+    if not request.is_json:
+        return jsonify({"erro": "Envie um JSON"}), 400
+
+    dados = request.get_json()
+    tempo = dados.get('tempo_impressao_horas')
+    peso = dados.get('peso_gramas')
+
+    if not tempo or not peso:
+        return jsonify({"erro": "Faltam dados: tempo e peso são obrigatórios"}), 400
+
+    try:
+        # Cálculo Matemático
+        calculo = calcular_matematica(dados)
+
+        # Geração do Número (Sem argumentos aqui!)
+        num_proposta = gerar_numero_proposta()
+
+        # Persistência
+        nova_simulacao = Simulacao3D(
+            cliente_id=cliente_id_token,
+            numero_proposta=num_proposta,
+            tempo_horas=float(tempo),
+            peso_gramas=float(peso),
+            preco_calculado=calculo['preco_final'],
+            usada_para_compra=False
+        )
+
+        db.session.add(nova_simulacao)
+        db.session.commit()
+
+        return jsonify({
+            "status": "sucesso",
+            "id_simulacao": nova_simulacao.id,
+            "numero_proposta": nova_simulacao.numero_proposta,
+            "orcamento": {
+                "custo_material": calculo['insumos'],
+                "custo_processamento": calculo['custo_maquina'],
+                "servico_acabamento": calculo['acabamento'],
+                "preco_venda_sugerido": calculo['preco_final']
+            }
+        }), 201
+
+    except Exception as e:
+        db.session.rollback()
+        import traceback
+        traceback.print_exc()  # Isso ajuda a ver o erro real no console
+        return jsonify({"erro": "Erro ao gerar proposta", "detalhe": str(e)}), 500
+
+
+@app.route('/motor3d/checkout', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Motor 3D'],
+    'summary': 'Efetivar Compra por Cotação',
+    'description': 'Recebe o ID da simulação anterior, aplica frete/cupom e gera o pedido.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'numero_proposta': {'type': 'integer', 'example': 2026849102},
+                    'id_endereco': {'type': 'integer', 'example': 1},
+                    'cupom': {'type': 'string', 'example': 'DESCONTO10'},
+                    'valor_frete': {'type': 'number', 'example': 25.50},
+                    'tipo_frete': {'type': 'string', 'example': 'SEDEX'}
+                },
+                'required': ['numero_proposta', 'id_endereco', 'valor_frete']
+            }
+        }
+    ],
+    'responses': {
+        201: {'description': 'Pedido gerado com sucesso'},
+        400: {'description': 'Erro de validação ou estoque'},
+        403: {'description': 'Proposta pertence a outro cliente'},
+        404: {'description': 'Cotação não encontrada'}
+    }
+})
+def checkout_simulacao(cliente_id_token):
+    try:
+        id_cliente = int(cliente_id_token)
+    except ValueError:
+        return jsonify({'erro': 'Token de usuário inválido'}), 401
+
+    dados = request.json or {}
+    num_proposta = dados.get('numero_proposta')
+    id_endereco = dados.get('id_endereco')
+
+    # 1. BUSCAR A SIMULAÇÃO NO BANCO
+    simulacao = Simulacao3D.query.filter_by(numero_proposta=num_proposta).first()
+
+    # 2. VALIDAÇÕES DE SEGURANÇA
+    if not simulacao:
+        return jsonify({'erro': 'Cotação não encontrada'}), 404
+
+    if simulacao.cliente_id != id_cliente:
+        return jsonify({'erro': 'Esta cotação pertence a outro usuário'}), 403
+
+    if simulacao.usada_para_compra:
+        return jsonify({'erro': 'Esta cotação já foi utilizada em um pedido'}), 400
+
+    # --- CORREÇÃO AQUI: VALIDAÇÃO DO ENDEREÇO ---
+    # Verifica se o endereço existe E se pertence ao cliente logado
+    endereco_valido = Endereco.query.filter_by(id=id_endereco, cliente_id=id_cliente).first()
+
+    if not endereco_valido:
+        return jsonify({'erro': 'Endereço inválido ou não pertence ao cliente.'}), 400
+    # ---------------------------------------------
+
+    cliente = db.session.get(Cliente, id_cliente)
+
+    try:
+        valor_produto = float(simulacao.preco_calculado)
+        nome_produto = f"Impressão 3D (Proposta #{num_proposta})"
+        desc_produto = f"Ref Cotação #{simulacao.id}. Tempo: {simulacao.tempo_horas}h / Peso: {simulacao.peso_gramas}g."
+
+        # --- Lógica de Frete e Cupom ---
+        valor_frete = float(dados.get('valor_frete', 0.0))
+        tipo_frete = dados.get('tipo_frete', 'Entrega')
+        codigo_cupom = dados.get('cupom')
+        valor_desconto = 0.0
+
+        if codigo_cupom:
+            try:
+                cupom_obj = CupomService.buscar_por_codigo(codigo_cupom)
+                if cupom_obj:
+                    CupomService.validar_regras(cupom_obj, id_cliente)
+                    valor_desconto = CupomService.calcular_desconto(cupom_obj, valor_produto)
+            except Exception as e:
+                print(f"Erro cupom: {e}")
+                pass
+
+                # --- CRIAÇÃO DO PRODUTO (Categoria 99) ---
+        novo_produto = Produto(
+            nome=nome_produto,
+            descricao=desc_produto,
+            id_categoria=99,
+            imagem="icone_3d.png"
+        )
+        db.session.add(novo_produto)
+        db.session.flush()
+
+        # --- CRIAÇÃO DA VARIAÇÃO ---
+        nova_variacao = ProdutoVariacao(
+            produto_id=novo_produto.id,
+            preco=valor_produto,
+            quantidade=0,
+            sku=f"3D-PROP-{num_proposta}",
+            atributos={"Origem": "Motor 3D", "Proposta": str(num_proposta)}
+        )
+        db.session.add(nova_variacao)
+        db.session.flush()
+
+        # --- GERA COMPRA ---
+        compra = Compra(
+            id_cliente=id_cliente,
+            id_endereco=id_endereco,  # Agora sabemos que este ID é válido
+            email=cliente.email if cliente else "pendente@email.com",
+            situacao_pagamento='pendente',
+            ref=gerar_ref_unico()
+        )
+        db.session.add(compra)
+        db.session.flush()
+
+        # --- 1. ITEM DA COMPRA (PRODUTO) ---
+        db.session.add(ItemCompra(
+            id_compra=compra.id,
+            id_produto=novo_produto.id,
+            id_variacao=nova_variacao.id,
+            descricao=nome_produto,
+            quantidade=1,
+            valor_unitario=valor_produto,
+            valor_total=valor_produto
+        ))
+
+        # --- 2. ITEM DA COMPRA (FRETE) ---
+        if valor_frete > 0:
+            db.session.add(ItemCompra(
+                id_compra=compra.id,
+                id_produto=None,
+                id_variacao=None,
+                descricao=f'Frete ({tipo_frete})',
+                quantidade=1,
+                valor_unitario=valor_frete,
+                valor_total=valor_frete
+            ))
+
+        # --- 3. ITEM DA COMPRA (DESCONTO) ---
+        if valor_desconto > 0:
+            db.session.add(ItemCompra(
+                id_compra=compra.id,
+                id_produto=None,
+                id_variacao=None,
+                descricao=f'Desconto Cupom: {codigo_cupom}',
+                quantidade=1,
+                valor_unitario=-valor_desconto,
+                valor_total=-valor_desconto
+            ))
+
+        # --- MARCA SIMULAÇÃO COMO USADA ---
+        simulacao.usada_para_compra = True
+
+        db.session.commit()
+
+        # Notificação
+        try:
+            valor_final_pedido = valor_produto + valor_frete - valor_desconto
+            threading.Thread(target=enviar_compra_discord, args=({
+                                                                     "cliente": f"{cliente.nome} (Motor 3D)",
+                                                                     "pedido_id": compra.id,
+                                                                     "valor": valor_final_pedido,
+                                                                     "produto": f"1x {nome_produto} + Frete"
+                                                                 },)).start()
+        except:
+            pass
+
+        return jsonify({
+            'id_compra': compra.id,
+            'msg': 'Pedido gerado com sucesso!',
+            'resumo': {
+                'subtotal': valor_produto,
+                'frete': valor_frete,
+                'desconto': valor_desconto,
+                'total': valor_produto + valor_frete - valor_desconto
+            }
+        }), 201
+
+    except Exception as e:
+        db.session.rollback()
+        print(f"Erro no checkout 3D: {str(e)}")
+        return jsonify({'erro': 'Erro interno ao processar pedido'}), 500
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, threaded=True)

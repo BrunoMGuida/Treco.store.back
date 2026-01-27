@@ -295,3 +295,24 @@ class Avaliacao(db.Model):
             "data": self.data_criacao.isoformat(),
             "id_produto": self.id_produto
         }
+
+
+class Simulacao3D(db.Model):
+    __tablename__ = 'simulacoes_3d'
+
+    id = db.Column(db.Integer, primary_key=True)
+    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
+
+    # --- NOVO CAMPO ---
+    # Guarda o número gerado (ex: 2026123456)
+    numero_proposta = db.Column(db.BigInteger, unique=True)
+    # ------------------
+
+    tempo_horas = db.Column(db.Float)
+    peso_gramas = db.Column(db.Float)
+    preco_calculado = db.Column(db.Numeric(10, 2))
+    usada_para_compra = db.Column(db.Boolean, default=False)
+    data_criacao = db.Column(db.DateTime, default=datetime.utcnow)
+
+    cliente = db.relationship('Cliente', backref='simulacoes')
+
