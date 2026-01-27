@@ -2270,7 +2270,7 @@ def cadastrar_produto_com_variacoes(client_id):
 @swag_from({
     'tags': ['Estoque'],
     'summary': 'Listar produtos com preço "a partir de", estoque total e nota média',
-    'description': 'Retorna lista otimizada. Preço é o menor valor entre as variações e Estoque é a soma de todas as variações.',
+    'description': 'Retorna lista otimizada. Ignora produtos da categoria 99 (Serviços).',
     'responses': {
         200: {
             'description': 'Lista completa',
@@ -2281,11 +2281,10 @@ def cadastrar_produto_com_variacoes(client_id):
                     'properties': {
                         'id': {'type': 'integer'},
                         'nome': {'type': 'string'},
-                        'preco_a_partir_de': {'type': 'number',
-                                              'description': 'Menor preço encontrado entre as variações'},
+                        'preco_a_partir_de': {'type': 'number'},
                         'imagem': {'type': 'string'},
-                        'estoque_total': {'type': 'integer', 'description': 'Soma do estoque de todas as variações'},
-                        'media_avaliacao': {'type': 'number', 'example': 4.5}
+                        'estoque_total': {'type': 'integer'},
+                        'media_avaliacao': {'type': 'number'}
                     }
                 }
             }
@@ -2294,7 +2293,6 @@ def cadastrar_produto_com_variacoes(client_id):
 })
 def listar_produtos():
     # 1. Subquery para calcular a Média de Avaliações (apenas aprovadas)
-    # .correlate(Produto) liga essa subquery à query principal
     sq_media = db.session.query(func.avg(Avaliacao.nota)) \
         .filter(Avaliacao.id_produto == Produto.id) \
         .filter(Avaliacao.status == 'aprovado') \
@@ -2314,20 +2312,18 @@ def listar_produtos():
         .scalar_subquery()
 
     # 4. Query Principal
-    # Buscamos o Objeto Produto + os 3 valores calculados
     resultados = db.session.query(
         Produto,
         func.coalesce(sq_media, 0).label('media'),
         func.coalesce(sq_menor_preco, 0).label('preco_min'),
         func.coalesce(sq_estoque_total, 0).label('estoque_total')
+    ).filter(
+        Produto.id_categoria != 99  # <--- FILTRO ADICIONADO AQUI
     ).order_by(func.random()).all()
 
     lista_final = []
 
     for produto, media, preco_min, estoque_total in resultados:
-        # Aqui NÃO chamamos produto.to_dict_short() diretamente se ele fizer queries internas.
-        # Montamos o dicionário manualmente usando os dados que JÁ buscamos (muito mais rápido).
-
         dados_produto = {
             "id": produto.id,
             "nome": produto.nome,
@@ -2335,7 +2331,7 @@ def listar_produtos():
             "preco_a_partir_de": float(preco_min),
             "estoque_total": int(estoque_total),
             "media_avaliacao": round(float(media), 1),
-            "tem_variacoes": estoque_total > 0  # Flag opcional útil pro front
+            "tem_variacoes": estoque_total > 0
         }
 
         lista_final.append(dados_produto)
