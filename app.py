@@ -4023,7 +4023,7 @@ def cancelar_compra(cliente_id, id_compra):
         # Se houver recibo com Stripe ID (Exemplo)
         if recibo and recibo.stripe_charge_id:
             try:
-                # sdk.refund().create(recibo.stripe_charge_id)
+                sdk.refund().create(recibo.stripe_charge_id)
                 msg_estorno = "Estorno solicitado ao gateway com sucesso."
             except Exception as ex:
                 msg_estorno = f"Erro ao comunicar com gateway: {str(ex)}"
