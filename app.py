@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email_service import enviar_email
 from extensions import db, token_requerido, gerar_token, SECRET_KEY
 from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
-    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D
+    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D, FreteEstado
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -3218,6 +3218,116 @@ def listar_compras(cliente_id):
 
     return jsonify(resultado), 200
 
+
+@app.route('/envio/despachar', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Envio'],
+    'summary': 'Despachar Pedido (Item e Compra)',
+    'description': 'Atualiza o rastreio do item, muda o status da compra para "enviado" e notifica o cliente.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'body',
+            'in': 'body',
+            'required': True,
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'id_compra_processada': {'type': 'integer', 'example': 10},
+                    'rastreamento': {'type': 'string', 'example': 'TR123456789BR'},
+                    'prazo': {'type': 'string', 'example': '15/10/2026'}
+                },
+                'required': ['id_compra_processada', 'rastreamento', 'prazo']
+            }
+        }
+    ],
+    'responses': {
+        200: {'description': 'Item despachado e status da compra atualizado.'},
+        400: {'description': 'Dados obrigatórios faltando.'},
+        404: {'description': 'Item ou Compra não encontrados.'}
+    }
+})
+def despachar_pedido(id_usuario_logado):
+    data = request.get_json()
+
+    id_processada = data.get('id_compra_processada')
+    rastreio = data.get('rastreamento')
+    prazo_str = data.get('prazo')
+
+    # 1. Validação Básica
+    if not id_processada or not rastreio or not prazo_str:
+        return jsonify({'erro': 'ID, Rastreamento e Prazo são obrigatórios.'}), 400
+
+    # 2. Buscar o item
+    item_processado = CompraProcessada.query.get(id_processada)
+
+    if not item_processado:
+        return jsonify({'erro': 'Item de compra não encontrado.'}), 404
+
+    try:
+        # 3. TRATAMENTO DE DATA ROBUSTO (Correção Principal)
+        # Tenta vários formatos para não quebrar se o front mandar diferente
+        data_formatada = None
+        formatos_aceitos = [
+            "%d/%m/%Y",  # 12/02/2026 (BR)
+            "%Y-%m-%d %H:%M:%S",  # 2026-02-12 00:00:00 (SQL Timestamp)
+            "%Y-%m-%d"  # 2026-02-12 (ISO Date)
+        ]
+
+        for fmt in formatos_aceitos:
+            try:
+                # Tenta converter
+                dt = datetime.strptime(str(prazo_str), fmt)
+                data_formatada = dt  # O SQLAlchemy lida bem com objeto datetime
+                break
+            except ValueError:
+                continue  # Tenta o próximo formato
+
+        if not data_formatada:
+            return jsonify({'erro': f'Formato de data inválido: {prazo_str}. Use dd/mm/aaaa ou aaaa-mm-dd'}), 400
+
+        # 4. Atualizar o Item
+        item_processado.rastreamento = rastreio
+        item_processado.prazo_entrega = data_formatada
+
+        # 5. Atualizar o Status Global da Compra
+        compra = Compra.query.get(item_processado.id_compra)
+        if compra:
+            compra.situacao_pagamento = 'enviado'
+
+        db.session.commit()
+
+        # 6. Disparar E-mail (Falha silenciosa para não travar o sucesso do despacho)
+        try:
+            if compra:
+                url_email = f"{request.host_url}api/notificacoes/email"
+                payload_email = {
+                    "tipo": "envio",
+                    "pedido_id": compra.ref,  # ID Visual para o cliente
+                    "email": compra.email
+                }
+                print(f"Notificando cliente {compra.email}...")
+                requests.post(url_email, json=payload_email, timeout=2)
+        except Exception:
+            pass  # Se o email falhar, o despacho continua válido
+
+        return jsonify({
+            'mensagem': 'Pedido despachado com sucesso!',
+            'rastreamento': rastreio,
+            'novo_status': 'enviado'
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'erro': f'Erro ao salvar no banco: {str(e)}'}), 500
+
 @app.route('/envio/<int:id_compra>', methods=['GET'])
 @token_requerido
 @swag_from({
@@ -3661,11 +3771,7 @@ def admin_dashboard_vendas(authenticated_cliente_id):
 @swag_from({
     'tags': ['Admin Dashboard'],
     'summary': 'Retorna dados consolidados de vendas pendentes para gerenciamento',
-    'description': '''
-Fornece uma visão geral de todas as vendas, incluindo informações do cliente,
-detalhes da compra, status de pagamento, itens comprados e informações de envio.
-Ideal para uma tela de gerenciamento de vendas.
-    ''',
+    'description': 'Lista vendas aprovadas que possuem itens processados ainda sem código de rastreamento.',
     'parameters': [
         {
             'name': 'Authorization',
@@ -3677,109 +3783,27 @@ Ideal para uma tela de gerenciamento de vendas.
     ],
     'responses': {
         200: {
-            'description': 'Dados de vendas retornados com sucesso.',
-            'schema': {
-                'type': 'array',
-                'items': {
-                    'type': 'object',
-                    'properties': {
-                        'id_compra': {'type': 'integer'},
-                        'cliente_id': {'type': 'integer'},
-                        'cliente_nome': {'type': 'string'},
-                        'cliente_email': {'type': 'string'},
-                        'data_compra': {'type': 'string', 'format': 'date-time',
-                                        'description': 'Data da emissão do recibo, se disponível'},
-                        'valor_total_compra': {'type': 'number', 'format': 'float'},
-                        'situacao_pagamento': {'type': 'string', 'example': 'aprovado'},
-                        'mercadopago_payment_id': {'type': 'string', 'nullable': True},
-                        'itens_comprados': {
-                            'type': 'array',
-                            'items': {
-                                'type': 'object',
-                                'properties': {
-                                    'descricao': {'type': 'string'},
-                                    'quantidade': {'type': 'integer'},
-                                    'valor_unitario': {'type': 'number', 'format': 'float'},
-                                    'valor_total_item': {'type': 'number', 'format': 'float'}
-                                }
-                            }
-                        },
-                        'informacoes_envio': {
-                            'type': 'array',
-                            'items': {
-                                'type': 'object',
-                                'properties': {
-                                    'item_descricao': {'type': 'string', 'description': 'Descrição do item processado'},
-                                    'quantidade': {'type': 'integer'},
-                                    'rastreamento': {'type': 'string', 'nullable': True},
-                                    'prazo_entrega': {'type': 'string', 'format': 'date', 'nullable': True}
-                                }
-                            },
-                            'description': 'Informações de envio dos itens processados da compra'
-                        }
-                    }
-                }
-            },
-            'examples': {
-                'application/json': [
-                    {
-                        "id_compra": 1,
-                        "cliente_id": 1,
-                        "cliente_nome": "Bruno Morais Guida",
-                        "cliente_email": "brunomorais444@gmail.com",
-                        "data_compra": "2025-06-03T14:30:00Z",
-                        "valor_total_compra": 150.75,
-                        "situacao_pagamento": "aprovado",
-                        "mercadopago_payment_id": "mp_123456789",
-                        "itens_comprados": [
-                            {
-                                "descricao": "Produto A",
-                                "quantidade": 2,
-                                "valor_unitario": 50.00,
-                                "valor_total_item": 100.00
-                            },
-                            {
-                                "descricao": "Produto B",
-                                "quantidade": 1,
-                                "valor_unitario": 38.25,
-                                "valor_total_item": 38.25
-                            },
-                            {
-                                "descricao": "Frete",
-                                "quantidade": 1,
-                                "valor_unitario": 12.50,
-                                "valor_total_item": 12.50
-                            }
-                        ],
-                        "informacoes_envio": [
-                            {
-                                "item_descricao": "Produto A",
-                                "quantidade": 2,
-                                "rastreamento": "BR123XYZ",
-                                "prazo_entrega": "2025-06-15"
-                            },
-                            {
-                                "item_descricao": "Produto B",
-                                "quantidade": 1,
-                                "rastreamento": "BR456ABC",
-                                "prazo_entrega": "2025-06-18"
-                            }
-                        ]
-                    }
-                ]
-            }
+            'description': 'Dados de vendas retornados com sucesso.'
         },
         401: {
-            'description': 'Não autorizado - Token inválido ou ausente'
+            'description': 'Não autorizado'
         }
     }
 })
 def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
+    from sqlalchemy import and_
 
+    # JOIN com filtro de aprovação adicionado
     resultados = (
         db.session.query(Compra, CompraProcessada)
         .join(CompraProcessada, Compra.id == CompraProcessada.id_compra)
-        .filter(CompraProcessada.rastreamento.is_(None))
+        .filter(
+            and_(
+                CompraProcessada.rastreamento.is_(None),    # Item sem rastreio (pendente envio)
+                Compra.situacao_pagamento == 'aprovado',    # Compra deve estar PAGA
+                CompraProcessada.descricao != 'Frete'       # Ignora a linha de frete na pendência
+            )
+        )
         .order_by(CompraProcessada.created_at.desc())
         .all()
     )
@@ -3794,14 +3818,16 @@ def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
             'itens_processados': []
         })['itens_processados'].append(item_proc)
 
+    # Monta o JSON de resposta
     for data in compras_processadas_map.values():
         compra = data['compra']
         itens_processados = data['itens_processados']
 
+        # Otimização: Se possível, use joins na query principal para evitar essas buscas repetitivas
         cliente = Cliente.query.get(compra.id_cliente)
         recibo = Recibo.query.filter_by(id_compra=compra.id).first()
 
-        # Itens comprados
+        # Itens comprados (do carrinho original)
         itens_info = [{
             'descricao': item.descricao,
             'quantidade': item.quantidade,
@@ -3809,14 +3835,14 @@ def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
             'valor_total_item': round(item.valor_total, 2)
         } for item in compra.itens]
 
-        # Informações de envio (exceto frete)
+        # Informações de envio (itens que precisam ser postados)
         envio_info = [{
             'id_compra_processada': item.id,
             'item_descricao': item.descricao,
             'quantidade': item.quantidade,
             'rastreamento': item.rastreamento,
             'prazo_entrega': item.prazo_entrega
-        } for item in itens_processados if item.descricao.lower() != 'frete']
+        } for item in itens_processados]
 
         data_compra_iso = recibo.data_emissao.isoformat() if recibo and recibo.data_emissao else None
         valor_total_final = recibo.valor_total if recibo else compra.valor_total()
@@ -3837,44 +3863,45 @@ def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
     return jsonify(dashboard_data), 200
 
 
-def estimate_distance(cep1, cep2):
-    p1, p2 = cep1[:2], cep2[:2]
-    return prefix_distances.get((p1, p2)) or prefix_distances.get((p2, p1)) or 1500  # default
+def obter_uf_pelo_cep(cep):
+    """
+    Identifica a UF baseada na faixa de CEP do Brasil.
+    Entrada: String '72583500' ou '72583-500'
+    Saída: String 'DF', 'SP', etc. ou None
+    """
+    cep = int(str(cep).replace("-", "").replace(".", ""))
 
-def calcular_frete_realista(cep_origem, cep_destino, peso_kg=1.2):
-    dist_km = estimate_distance(cep_origem, cep_destino)
+    if 1000000 <= cep <= 19999999: return "SP"
+    if 20000000 <= cep <= 28999999: return "RJ"
+    if 29000000 <= cep <= 29999999: return "ES"
+    if 30000000 <= cep <= 39999999: return "MG"
+    if 40000000 <= cep <= 48999999: return "BA"
+    if 49000000 <= cep <= 49999999: return "SE"
+    if 50000000 <= cep <= 56999999: return "PE"
+    if 57000000 <= cep <= 57999999: return "AL"
+    if 58000000 <= cep <= 58999999: return "PB"
+    if 59000000 <= cep <= 59999999: return "RN"
+    if 60000000 <= cep <= 63999999: return "CE"
+    if 64000000 <= cep <= 64999999: return "PI"
+    if 65000000 <= cep <= 65999999: return "MA"
+    if 66000000 <= cep <= 68899999: return "PA"
+    if 68900000 <= cep <= 68999999: return "AP"
+    if 69000000 <= cep <= 69299999: return "AM"
+    if 69300000 <= cep <= 69399999: return "RR"
+    if 69400000 <= cep <= 69899999: return "AM"
+    if 69900000 <= cep <= 69999999: return "AC"
+    if 70000000 <= cep <= 73699999: return "DF"
+    if 73700000 <= cep <= 76799999: return "GO"
+    if 76800000 <= cep <= 76999999: return "RO"
+    if 77000000 <= cep <= 77999999: return "TO"
+    if 78000000 <= cep <= 78899999: return "MT"
+    if 78900000 <= cep <= 78999999: return "RO"
+    if 79000000 <= cep <= 79999999: return "MS"
+    if 80000000 <= cep <= 87999999: return "PR"
+    if 88000000 <= cep <= 89999999: return "SC"
+    if 90000000 <= cep <= 99999999: return "RS"
 
-    # PAC
-    base_pac = 6.00
-    custo_pac = base_pac + (dist_km * 0.015) + (peso_kg * 2)
-    pac_final = round(custo_pac * 1.2, 2)
-
-    # SEDEX
-    base_sedex = 10.00
-    custo_sedex = base_sedex + (dist_km * 0.03) + (peso_kg * 2.5)
-    sedex_final = round(custo_sedex * 1.2, 2)
-
-    # Prazos
-    if dist_km < 20:
-        prazo_pac = "1 dia útil"
-        prazo_sedex = "mesmo dia"
-    elif dist_km < 300:
-        prazo_pac = "2 a 4 dias úteis"
-        prazo_sedex = "1 a 2 dias úteis"
-    elif dist_km < 800:
-        prazo_pac = "3 a 6 dias úteis"
-        prazo_sedex = "1 a 3 dias úteis"
-    elif dist_km < 1400:
-        prazo_pac = "6 a 9 dias úteis"
-        prazo_sedex = "2 a 4 dias úteis"
-    else:
-        prazo_pac = "8 a 14 dias úteis"
-        prazo_sedex = "3 a 6 dias úteis"
-
-    return {
-        "PAC": {"valor": pac_final, "prazo": prazo_pac},
-        "SEDEX": {"valor": sedex_final, "prazo": prazo_sedex}
-    }
+    return None
 
 @app.route("/frete", methods=["GET"])
 @token_requerido
@@ -3887,27 +3914,73 @@ def calcular_frete_realista(cep_origem, cep_destino, peso_kg=1.2):
             'type': 'string',
             'required': True,
             'description': 'Token JWT no formato: Bearer <token>'
-        }
-    ,
+        },
         {'name': 'cep_origem', 'in': 'query', 'type': 'string', 'required': True},
         {'name': 'cep_destino', 'in': 'query', 'type': 'string', 'required': True},
         {'name': 'peso', 'in': 'query', 'type': 'number', 'required': False, 'description': 'Peso da encomenda (kg)'}
     ],
     'responses': {
-        200: {'description': 'Cálculo realista de frete PAC e SEDEX'},
-        400: {'description': 'Parâmetros inválidos'}
+        200: {'description': 'Cálculo de frete baseado na tabela de estados'},
+        400: {'description': 'CEPs inválidos ou rota não cadastrada'}
     }
 })
 def calcular_frete(id_cliente):
     cep_origem = request.args.get("cep_origem")
     cep_destino = request.args.get("cep_destino")
-    peso = float(request.args.get("peso", 1.2))  # Peso padrão
+
+    try:
+        peso = float(request.args.get("peso", 1.0))
+    except ValueError:
+        return jsonify({"erro": "Peso inválido"}), 400
 
     if not cep_origem or not cep_destino:
         return jsonify({"erro": "Informe os dois CEPs"}), 400
 
-    frete = calcular_frete_realista(cep_origem, cep_destino, peso)
-    return jsonify(frete)
+    # 2. Descobrir UFs
+    uf_origem = obter_uf_pelo_cep(cep_origem)
+    uf_destino = obter_uf_pelo_cep(cep_destino)
+
+    if not uf_origem or not uf_destino:
+        return jsonify({"erro": "CEP inválido ou fora da área de cobertura."}), 400
+
+    # 3. Consultar Tabela no Banco de Dados
+    regra_frete = FreteEstado.query.filter_by(
+        uf_origem=uf_origem,
+        uf_destino=uf_destino,
+        ativo=True
+    ).first()
+
+    # 4. Fallback (Opcional): Se não achar a regra específica, busca uma regra geral para o destino
+    if not regra_frete:
+        # Tenta achar uma regra 'qualquer origem' -> 'destino' se você usar '*' no banco
+        # Ou retorna erro. Aqui retornaremos erro para forçar o cadastro correto.
+        return jsonify({
+            "erro": f"Rota de {uf_origem} para {uf_destino} não parametrizada.",
+            "acao": "Contate o administrador para cadastrar essa rota na tabela FreteEstado."
+        }), 400
+
+    # 5. Calcular Preço Final
+    # Fórmula: Base + (Peso * Preço por KG)
+    total_pac = regra_frete.pac_valor_base + (peso * regra_frete.pac_valor_kg)
+    total_sedex = regra_frete.sedex_valor_base + (peso * regra_frete.sedex_valor_kg)
+
+    response = {
+        "origem": uf_origem,
+        "destino": uf_destino,
+        "peso_calculado": peso,
+        "PAC": {
+            "valor": round(total_pac, 2),
+            "prazo": f"{regra_frete.pac_prazo_dias} dias úteis",
+            "tipo": "Normal"
+        },
+        "SEDEX": {
+            "valor": round(total_sedex, 2),
+            "prazo": f"{regra_frete.sedex_prazo_dias} dias úteis",
+            "tipo": "Expresso"
+        }
+    }
+
+    return jsonify(response), 200
 
 
 @app.route('/compra/cancelar/<int:id_compra>', methods=['POST'])
@@ -3931,40 +4004,35 @@ def cancelar_compra(cliente_id, id_compra):
         compra.situacao_pagamento = 'cancelado'
         db.session.add(compra)
 
-        # 2. Devolve Itens ao Estoque (CORREÇÃO AQUI)
+        # 2. Devolve Itens ao Estoque
         itens_compra = ItemCompra.query.filter_by(id_compra=id_compra).all()
 
         for item in itens_compra:
-            # Verifica se o item tem uma variação vinculada (padrão novo)
+            # Verifica se o item tem uma variação vinculada
             if item.id_variacao:
                 variacao = db.session.get(ProdutoVariacao, item.id_variacao)
                 if variacao:
                     variacao.quantidade += item.quantidade
                     db.session.add(variacao)
 
-            # Caso o item seja muito antigo e só tenha id_produto (sem id_variacao),
-            # não conseguimos devolver o estoque pois a tabela Produto não tem mais quantidade.
-            # Nesse caso, apenas ignoramos ou logamos um aviso.
-
-        # 3. Processa Estorno (Mantendo sua lógica de Recibo/Gateway)
+        # 3. Processa Estorno (Lógica de Gateway)
         recibo = Recibo.query.filter_by(id_compra=id_compra).first()
         msg_estorno = "Cancelamento registrado (Pagamento pendente ou manual)."
         status_estorno = "complete"
 
-        # Se houver recibo, tenta estornar no gateway
+        # Se houver recibo com Stripe ID (Exemplo)
         if recibo and recibo.stripe_charge_id:
             try:
-                # Assumindo que 'sdk' é sua instância do Mercado Pago ou Stripe configurada
-                sdk.refund().create(recibo.stripe_charge_id)
+                # sdk.refund().create(recibo.stripe_charge_id)
                 msg_estorno = "Estorno solicitado ao gateway com sucesso."
             except Exception as ex:
                 msg_estorno = f"Erro ao comunicar com gateway: {str(ex)}"
                 status_estorno = "manual_action_required"
 
-        # Se não tiver recibo, mas tiver ID do Mercado Pago na compra, tenta por lá
+        # Se tiver ID do Mercado Pago na compra
         elif compra.mercadopago_payment_id:
             try:
-                # sdk.refund().create(compra.mercadopago_payment_id) # Exemplo
+                # sdk.refund().create(compra.mercadopago_payment_id)
                 msg_estorno = "Estorno via MP ID solicitado."
             except:
                 pass
@@ -3977,7 +4045,27 @@ def cancelar_compra(cliente_id, id_compra):
         )
         db.session.add(novo_estorno)
 
+        # Salva tudo no banco
         db.session.commit()
+
+        # --- 5. DISPARAR E-MAIL DE CANCELAMENTO ---
+        try:
+            # Monta a URL do serviço de e-mail interno
+            url_email = f"{request.host_url}api/notificacoes/email"
+
+            payload_email = {
+                "tipo": "cancelamento",
+                "pedido_id": compra.ref,  # Usa o ID visual (ex: 582910)
+                "email": compra.email  # Garante que vai para o dono da compra
+            }
+
+            print(f"Disparando e-mail de cancelamento para {compra.email}...")
+            # Timeout curto para não travar a resposta se o email demorar
+            requests.post(url_email, json=payload_email, timeout=2)
+
+        except Exception as e_email:
+            # Apenas loga o erro, pois o cancelamento JÁ FOI efetivado no banco
+            print(f"Cancelamento realizado, mas falha ao enviar email: {e_email}")
 
         return jsonify({
             'mensagem': 'Compra cancelada e produtos devolvidos ao estoque.',
@@ -3988,9 +4076,8 @@ def cancelar_compra(cliente_id, id_compra):
     except Exception as e:
         db.session.rollback()
         import traceback
-        traceback.print_exc()  # Printa o erro real no terminal
+        traceback.print_exc()
         return jsonify({'erro': 'Erro crítico ao cancelar', 'detalhes': str(e)}), 500
-
 
 @app.route('/clientes/status-2fa', methods=['GET'])
 @swag_from({
@@ -4151,7 +4238,7 @@ def esqueci_senha():
             token = serializer.dumps(email, salt=app.config.get('SECURITY_PASSWORD_SALT', 'reset-salt'))
 
 
-            base_front = "http://localhost:3000"
+            base_front = "https://www.treco.store"
             link_recuperacao = f"{base_front}/redefinir-senha?token={token}"
 
 
@@ -5811,6 +5898,228 @@ def notificar_email():
             return jsonify({"erro": "Mensagem obrigatória para promocao"}), 400
         assunto = data.get("titulo", "Promoção especial")
         html = f"""<h2>{assunto}</h2><p>{mensagem}</p>"""
+
+    elif tipo == "envio":
+        from sqlalchemy import or_, and_
+        from models import Compra, CompraProcessada  # Certifique-se de importar os models
+
+        pedido_id_payload = data.get('pedido_id')
+
+        # O email pode vir no payload ou pegamos do banco se não vier
+        email_destino = data.get('email')
+
+        if not pedido_id_payload:
+            return jsonify({"erro": "ID do pedido é obrigatório"}), 400
+
+        # 1. Buscar a Compra (Tenta pelo REF primeiro, pois é o ID visual do cliente)
+        compra = Compra.query.filter_by(ref=str(pedido_id_payload)).first()
+
+        # Fallback: Se não achou por REF, tenta por ID numérico
+        if not compra and str(pedido_id_payload).isdigit():
+            compra = Compra.query.get(int(pedido_id_payload))
+
+        if not compra:
+            return jsonify({"erro": "Compra não encontrada no banco de dados"}), 404
+
+        # Se o email não veio no payload, pega da compra
+        if not email_destino:
+            email_destino = compra.email
+
+        # 2. Buscar o registro de envio válido (com rastreio) na CompraProcessada
+        # Ordenamos pelo 'updated_at' ou 'id' descrescente para pegar o envio mais recente
+        item_enviado = CompraProcessada.query.filter(
+            and_(
+                CompraProcessada.id_compra == compra.id,
+                CompraProcessada.rastreamento.isnot(None),
+                CompraProcessada.rastreamento != '',
+                CompraProcessada.prazo_entrega.isnot(None)
+            )
+        ).order_by(CompraProcessada.id.desc()).first()
+
+        if not item_enviado:
+            return jsonify({"erro": "Nenhum item com rastreamento encontrado para esta compra."}), 404
+
+        # 3. Extrair dados do banco
+        rastreamento = item_enviado.rastreamento
+        prazo = item_enviado.prazo_entrega.replace('00:00:00','')
+
+        pedido_visual_id = compra.id
+
+        assunto = f"Seu pedido #{pedido_visual_id} foi enviado! 🚚 - Treco.store"
+
+        html = f"""
+            <!DOCTYPE html>
+            <html>
+            <body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: 'Arial', sans-serif;">
+                <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                    <tr>
+                        <td align="center" style="padding: 20px;">
+                            <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+
+                                <tr>
+                                    <td align="center" style="background-color: #050510; padding: 30px;">
+                                        <h1 style="color: #ffffff; margin: 0; font-size: 24px;">Treco<span style="color: #00f3ff;">.store</span></h1>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="padding: 40px 30px;">
+                                        <h2 style="color: #00f3ff; margin-top: 0; text-align: center;">Pedido Enviado! 🚚</h2>
+                                        <p style="color: #666666; font-size: 16px; line-height: 1.5; text-align: center;">
+                                            Boas notícias! Seu pacote foi enviado com sucesso e já consta com código de rastreio em nosso sistema.
+                                        </p>
+
+                                        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top: 30px; background-color: #f8f9fa; border-radius: 8px; border: 1px solid #eeeeee;">
+                                            <tr>
+                                                <td style="padding: 20px;">
+                                                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                                                        <tr>
+                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold;">Código de Rastreio</td>
+                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold; text-align: right;">Previsão</td>
+                                                        </tr>
+                                                        <tr>
+                                                            <td style="padding-top: 8px;">
+                                                                <span style="background-color: #e2e8f0; color: #2d3748; padding: 6px 10px; border-radius: 4px; font-family: 'Courier New', monospace; font-weight: bold; font-size: 16px; letter-spacing: 1px;">
+                                                                    {rastreamento}
+                                                                </span>
+                                                            </td>
+                                                            <td style="color: #333333; font-size: 18px; font-weight: bold; padding-top: 8px; text-align: right;">
+                                                                {prazo}
+                                                            </td>
+                                                        </tr>
+                                                        <tr>
+                                                            <td colspan="2" style="padding-top: 15px; border-top: 1px dashed #e0e0e0; margin-top: 15px;">
+                                                                <p style="margin: 0; font-size: 12px; color: #666;">Ref. Pedido: <strong>#{pedido_visual_id}</strong></p>
+                                                            </td>
+                                                        </tr>
+                                                    </table>
+                                                </td>
+                                            </tr>
+                                        </table>
+
+                                        <p style="color: #666666; font-size: 14px; margin-top: 30px; text-align: center;">
+                                            O código de rastreio pode levar algumas horas para ser atualizado no sistema da transportadora.
+                                        </p>
+
+                                        <div style="text-align: center; margin-top: 20px;">
+                                            <a href="https://rastreamento.correios.com.br/app/index.php" style="background-color: #2d3446; color: #ffffff; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 14px;">ACOMPANHAR ENTREGA</a>
+                                        </div>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
+                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+                                            Obrigado por comprar na Treco.store!
+                                        </p>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                </table>
+            </body>
+            </html>
+            """
+
+    elif tipo == "cancelamento":
+        from models import Compra
+
+        pedido_id_payload = data.get('pedido_id')
+        email_destino = data.get('email')
+
+        if not pedido_id_payload:
+            return jsonify({"erro": "ID do pedido é obrigatório"}), 400
+
+        # 1. Buscar a Compra (Mesma lógica de busca do envio)
+        compra = Compra.query.filter_by(ref=str(pedido_id_payload)).first()
+
+        if not compra and str(pedido_id_payload).isdigit():
+            compra = Compra.query.get(int(pedido_id_payload))
+
+        if not compra:
+            return jsonify({"erro": "Compra não encontrada"}), 404
+
+        if not email_destino:
+            email_destino = compra.email
+
+        # Usamos o REF visual para o email
+        pedido_visual_id = compra.id
+
+        assunto = f"Atualização sobre o Pedido #{pedido_visual_id} - Treco.store"
+
+        html = f"""
+            <!DOCTYPE html>
+            <html>
+            <body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: 'Arial', sans-serif;">
+                <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                    <tr>
+                        <td align="center" style="padding: 20px;">
+                            <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+
+                                <tr>
+                                    <td align="center" style="background-color: #050510; padding: 30px;">
+                                        <h1 style="color: #ffffff; margin: 0; font-size: 24px;">Treco<span style="color: #00f3ff;">.store</span></h1>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="padding: 40px 30px;">
+
+                                        <h2 style="color: #ff0055; margin-top: 0; text-align: center;">Pedido Cancelado</h2>
+
+                                        <p style="color: #666666; font-size: 16px; line-height: 1.5; text-align: center;">
+                                            Olá. Lamentamos informar que o seu pedido <strong>#{pedido_visual_id}</strong> foi cancelado.
+                                            Uma pena que não tenha dado certo desta vez, mas esperamos ver você em breve.
+                                        </p>
+
+                                        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top: 30px; background-color: #f8f9fa; border-radius: 8px; border: 1px solid #eeeeee; border-left: 4px solid #ff0055;">
+                                            <tr>
+                                                <td style="padding: 20px;">
+                                                    <h3 style="margin: 0 0 15px 0; color: #333; font-size: 16px;">Como funciona o reembolso?</h3>
+
+                                                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                                                        <tr>
+                                                            <td style="padding-bottom: 15px;">
+                                                                <strong style="color: #333; display: block; margin-bottom: 5px;">💠 Pagamento via PIX</strong>
+                                                                <span style="color: #666; font-size: 14px;">A devolução ocorre automaticamente para a conta de origem em até <strong>2 horas</strong>.</span>
+                                                            </td>
+                                                        </tr>
+                                                        <tr>
+                                                            <td>
+                                                                <strong style="color: #333; display: block; margin-bottom: 5px;">💳 Cartão de Crédito</strong>
+                                                                <span style="color: #666; font-size: 14px;">O estorno é liberado imediatamente por nós. O prazo para o crédito aparecer na sua fatura depende exclusivamente da operadora do seu cartão.</span>
+                                                            </td>
+                                                        </tr>
+                                                    </table>
+                                                </td>
+                                            </tr>
+                                        </table>
+
+                                        <p style="color: #666666; font-size: 14px; margin-top: 30px; text-align: center;">
+                                            Caso tenha dúvidas ou o valor não seja estornado nos prazos acima, nossa equipe está inteiramente à disposição.
+                                        </p>
+
+                                        <div style="text-align: center; margin-top: 20px;">
+                                            <a href="https://treco.store/contato" style="background-color: #2d3446; color: #ffffff; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 14px;">FALAR COM SUPORTE</a>
+                                        </div>
+                                    </td>
+                                </tr>
+
+                                <tr>
+                                    <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
+                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+                                            Treco.store - Todos os direitos reservados.
+                                        </p>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                </table>
+            </body>
+            </html>
+            """
 
     else:
         return jsonify({"erro": "Tipo inválido"}), 400

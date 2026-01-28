@@ -316,3 +316,29 @@ class Simulacao3D(db.Model):
 
     cliente = db.relationship('Cliente', backref='simulacoes')
 
+
+class FreteEstado(db.Model):
+    __tablename__ = 'frete_estados'
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    uf_origem = db.Column(db.String(2), nullable=False, index=True)
+    uf_destino = db.Column(db.String(2), nullable=False, index=True)
+
+    pac_valor_base = db.Column(db.Float, nullable=False, default=10.00)  # Preço fixo inicial
+    pac_valor_kg = db.Column(db.Float, nullable=False, default=1.50)  # Preço por KG excedente
+    pac_prazo_dias = db.Column(db.Integer, nullable=False, default=7)  # Prazo estimado
+
+    sedex_valor_base = db.Column(db.Float, nullable=False, default=25.00)
+    sedex_valor_kg = db.Column(db.Float, nullable=False, default=3.50)
+    sedex_prazo_dias = db.Column(db.Integer, nullable=False, default=3)
+
+    ativo = db.Column(db.Boolean, default=True)
+
+    def to_dict(self):
+        return {
+            "origem": self.uf_origem,
+            "destino": self.uf_destino,
+            "pac": {"base": self.pac_valor_base, "kg": self.pac_valor_kg, "prazo": self.pac_prazo_dias},
+            "sedex": {"base": self.sedex_valor_base, "kg": self.sedex_valor_kg, "prazo": self.sedex_prazo_dias}
+        }
