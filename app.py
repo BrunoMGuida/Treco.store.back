@@ -1640,8 +1640,9 @@ def processar_pagamento(cliente_id, id_compra):
 def processar_pagamento_cartao(cliente_id, id_compra):
     dados = request.get_json()
     tipo = dados.get('tipo_pagamento')
+
     if tipo != 'credito':
-        return jsonify({'erro': 'Tipo de pagamento inválido. Apenas "credito" é aceito neste endpoint.'}), 400
+        return jsonify({'erro': 'Tipo de pagamento inválido. Apenas "credito" é aceito.'}), 400
 
     token = dados.get('token')
     email = dados.get('email')
@@ -1650,16 +1651,14 @@ def processar_pagamento_cartao(cliente_id, id_compra):
     doc_type = dados.get('doc_type')
     doc_number = dados.get('doc_number')
 
-
     if not token:
-        return jsonify({'erro': 'Token do cartão é obrigatório para pagamento com crédito'}), 400
+        return jsonify({'erro': 'Token obrigatório.'}), 400
     if not email or not payment_method_id:
-        return jsonify({'erro': 'Email e payment_method_id são obrigatórios'}), 400
+        return jsonify({'erro': 'Email e payment_method_id obrigatórios.'}), 400
 
     compra = Compra.query.get(id_compra)
     if not compra:
         return jsonify({'erro': 'Compra não encontrada'}), 404
-
 
     if compra.id_cliente != int(cliente_id):
         return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
@@ -1669,6 +1668,8 @@ def processar_pagamento_cartao(cliente_id, id_compra):
 
     try:
         valor_total = dados.get('transaction_amount')
+        if not valor_total:
+            valor_total = compra.valor_total()
 
         payer = {
             "email": email,
@@ -1678,44 +1679,60 @@ def processar_pagamento_cartao(cliente_id, id_compra):
             }
         }
 
-
         payment_data = {
-            "transaction_amount": valor_total,
+            "transaction_amount": float(valor_total),
             "token": token,
             "description": f"Compra em Treco.com - ID:{id_compra}",
-            "installments": installments,
+            "installments": int(installments),
             "payment_method_id": payment_method_id,
             "payer": payer,
-            "external_reference": compra.ref,
-
+            "external_reference": str(compra.ref),
         }
 
+        # 1. Cria Pagamento no MP
         pagamento = sdk.payment().create(payment_data)
         resultado = pagamento["response"]
 
-        compra.mercadopago_payment_id = resultado.get('id')
+        # Validação de erro técnico do MP
         if pagamento.get("status") != 201 and pagamento.get("status") != 200:
-            return jsonify({'erro': 'Falha ao processar o pagamento', 'detalhes': resultado}), 400
+            return jsonify({'erro': 'Erro técnico no gateway', 'detalhes': resultado}), 400
 
-        if resultado.get("status") == 'approved':
+        status_mp = resultado.get("status")  # approved, rejected, in_process
+        status_detail = resultado.get("status_detail")  # Motivo da recusa (ex: cc_rejected_insufficient_amount)
+
+        # 2. Lógica de Status
+        msg_retorno = ""
+        code_retorno = 200
+
+        compra.mercadopago_payment_id = str(resultado.get('id'))
+
+        if status_mp == 'approved':
             compra.situacao_pagamento = 'aprovado'
-        elif resultado.get("status") == 'pending':
+            msg_retorno = "Pagamento aprovado com sucesso!"
+            code_retorno = 200
+
+        elif status_mp == 'in_process' or status_mp == 'pending':
             compra.situacao_pagamento = 'pendente'
+            msg_retorno = "Pagamento em análise. Aguarde a confirmação."
+            code_retorno = 200
+
         else:
+            # rejected, cancelled, etc
             compra.situacao_pagamento = 'negado'
-            return jsonify({
-                'id_compra': compra.id,
-                'id_recibo': None,
-                'mensagem': 'Pagamento negado.',
-                'mercadopago_payment_id': compra.mercadopago_payment_id
-            }),401
+            msg_retorno = "Pagamento recusado."
+            # Retornamos 402 (Payment Required) ou 400 para o front saber que deu errado
+            code_retorno = 402
 
         db.session.add(compra)
 
-        if resultado.get("status") in ['approved', 'pending']:
+        # 3. Gera Recibo e Itens (Apenas se não foi negado)
+        recibo = None
+        if status_mp in ['approved', 'pending', 'in_process']:
             for item in compra.itens:
+                # Evita duplicar itens se reprocessar
                 existe = db.session.query(CompraProcessada).filter_by(
-                    id_compra=compra.id
+                    id_compra=compra.id,
+                    descricao=item.descricao
                 ).first()
 
                 if not existe:
@@ -1724,39 +1741,59 @@ def processar_pagamento_cartao(cliente_id, id_compra):
                         id_cliente=compra.id_cliente,
                         descricao=item.descricao,
                         quantidade=item.quantidade,
-                        valor_total=valor_total
+                        valor_total=item.valor_total
                     )
                     db.session.add(compra_proc)
 
             cliente = Cliente.query.get(compra.id_cliente)
-            enderecos = Endereco.query.filter_by(cliente_id=compra.id_cliente).first()
+            endereco_obj = Endereco.query.filter_by(cliente_id=compra.id_cliente).first()
+
             cpf_cnpj = cliente.cpfCnpj if cliente else None
-            endereco = f"{enderecos.rua}, {enderecos.numero}-{enderecos.complemento}, {enderecos.cidade}/{enderecos.estado}" if cliente else None
             nomeCompleto = f"{cliente.nome} {cliente.sobrenome}" if cliente else None
+            str_endereco = f"{endereco_obj.rua}, {endereco_obj.numero}" if endereco_obj else "N/A"
 
             recibo = Recibo(
                 id_compra=compra.id,
                 id_cliente=compra.id_cliente,
                 valor_total=valor_total,
-                stripe_charge_id=resultado.get('id'),
-                status_pagamento=resultado.get('status'),
+                stripe_charge_id=str(resultado.get('id')),
+                status_pagamento=status_mp,
                 cpf_cnpj=cpf_cnpj,
                 nome_cliente=nomeCompleto,
-                endereco_cliente=endereco,
+                endereco_cliente=str_endereco,
                 email_cliente=email,
             )
             db.session.add(recibo)
 
         db.session.commit()
 
+        # 4. Envia Email (Só se aprovado)
+        if status_mp == 'approved':
+            try:
+                url_email = f"{request.host_url}api/notificacoes/email"
+                payload_email = {
+                    "tipo": "compra",
+                    "email": email,
+                    "pedido_id": compra.ref
+                }
+                requests.post(url_email, json=payload_email, timeout=2)
+            except:
+                pass
+
+        # 5. Retorno Dinâmico (Aqui estava o erro)
         return jsonify({
             'id_compra': compra.id,
-            'id_recibo': recibo.id if 'recibo' in locals() else None,
-            'mensagem': 'Pagamento recusado. Entre em contato com a operadora do seu cartão.',
+            'id_recibo': recibo.id if recibo else None,
+            'mensagem': msg_retorno,
+            'status': status_mp,  # Envia o status real (ex: rejected)
+            'detalhe': status_detail,  # Envia o motivo (ex: saldo insuficiente)
             'mercadopago_payment_id': compra.mercadopago_payment_id
-        }),401
+        }), code_retorno
 
     except Exception as e:
+        db.session.rollback()
+        import traceback
+        traceback.print_exc()
         return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
 
 @app.route('/pagamento/status/<int:id_compra>', methods=['GET'])
