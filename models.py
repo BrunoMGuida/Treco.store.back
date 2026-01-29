@@ -216,7 +216,7 @@ class Recibo(db.Model):
     data_emissao = db.Column(db.DateTime, default=datetime.utcnow)
     valor_total = db.Column(db.Float, nullable=False)
     stripe_charge_id = db.Column(db.String(100), nullable=False)
-    status_pagamento = db.Column(db.String(50), nullable=False)
+    status_pagamento = 'Aprovado'
     cpf_cnpj = db.Column(db.String(20), nullable=True)
     nome_cliente = db.Column(db.String(100), nullable=True)
     endereco_cliente = db.Column(db.String(200), nullable=True)

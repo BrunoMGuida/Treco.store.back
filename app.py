@@ -1,13 +1,15 @@
 import hashlib
 import hmac
-import json
 import os
 import threading
 import uuid
 
-from datetime import datetime
 import pyotp
 import qrcode
+from reportlab.lib import colors
+from reportlab.platypus import Table, TableStyle
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 import time
 import base64
 
@@ -1701,6 +1703,12 @@ def processar_pagamento_cartao(cliente_id, id_compra):
             compra.situacao_pagamento = 'pendente'
         else:
             compra.situacao_pagamento = 'negado'
+            return jsonify({
+                'id_compra': compra.id,
+                'id_recibo': None,
+                'mensagem': 'Pagamento negado.',
+                'mercadopago_payment_id': compra.mercadopago_payment_id
+            }),401
 
         db.session.add(compra)
 
@@ -1744,9 +1752,9 @@ def processar_pagamento_cartao(cliente_id, id_compra):
         return jsonify({
             'id_compra': compra.id,
             'id_recibo': recibo.id if 'recibo' in locals() else None,
-            'mensagem': 'Pagamento aprovado, compra processada e recibo gerado com sucesso.',
+            'mensagem': 'Pagamento recusado. Entre em contato com a operadora do seu cartão.',
             'mercadopago_payment_id': compra.mercadopago_payment_id
-        })
+        }),401
 
     except Exception as e:
         return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
@@ -1958,8 +1966,11 @@ def atualizar_rastreio_compra(cliente_id_logado, id_compra):
         }
     }
 })
-def download_recibo(cliente_id,id_recibo):
+def download_recibo(cliente_id, id_recibo):
+    # Nota: id_recibo no parametro está sendo usado para buscar a compra no filtro
+    # Usa db.session.get ou filter antigo dependendo da sua versão do SQLAlchemy
     compra = Compra.query.filter_by(id=id_recibo, id_cliente=cliente_id).first()
+
     if not compra:
         return jsonify({'erro': 'Compra não encontrada'}), 404
 
@@ -1968,115 +1979,153 @@ def download_recibo(cliente_id,id_recibo):
         return jsonify({'erro': 'Recibo não encontrado'}), 404
 
     buffer = BytesIO()
-    p = canvas.Canvas(buffer, pagesize=A4)
+    c = canvas.Canvas(buffer, pagesize=A4)
     width, height = A4
 
-    margin_left = 20 * mm
-    margin_right = width - 20 * mm
-    y_start = height - 30 * mm
-    y = y_start
+    # --- CORES E ESTILOS DA MARCA ---
+    COR_PRIMARIA = colors.Color(5 / 255, 5 / 255, 16 / 255)  # #050510
+    COR_DESTAQUE = colors.Color(0, 243 / 255, 255 / 255)  # #00f3ff
+    COR_CINZA_CLARO = colors.Color(0.96, 0.96, 0.96)
+    COR_TEXTO = colors.Color(0.2, 0.2, 0.2)
 
-    p.setFont("Helvetica-Bold", 20)
-    p.drawString(margin_left, y, "RECIBO DE PAGAMENTO")
-    p.setLineWidth(1)
-    p.line(margin_left, y - 5 * mm, margin_right, y - 5 * mm)
-    p.setFont("Helvetica", 9)
-    p.drawRightString(margin_right, y, f"Data: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
-    y -= 15 * mm
+    # --- 1. CABEÇALHO (BANNER) ---
+    c.setFillColor(COR_PRIMARIA)
+    c.rect(0, height - 35 * mm, width, 35 * mm, fill=1, stroke=0)
 
-    # Informações do cliente
-    p.setFont("Helvetica-Bold", 11)
-    p.drawString(margin_left, y, "Informações do Cliente")
-    p.setFont("Helvetica", 9)
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"Nome: {recibo.nome_cliente or 'N/A'}")
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"CPF/CNPJ: {recibo.cpf_cnpj or 'N/A'}")
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"Endereço: {recibo.endereco_cliente or 'N/A'}")
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"Email: {recibo.email_cliente or 'N/A'}")
-    y -= 10 * mm
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 24)
+    c.drawString(20 * mm, height - 20 * mm, "Treco")
+    c.setFillColor(COR_DESTAQUE)
+    c.drawString(20 * mm + c.stringWidth("Treco", "Helvetica-Bold", 24), height - 20 * mm, ".store")
 
-    # Detalhes da compra
-    p.setFont("Helvetica-Bold", 11)
-    p.drawString(margin_left, y, "Detalhes da Compra")
-    p.setFont("Helvetica", 9)
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"Código da Compra: {recibo.id_compra}")
-    y -= 5 * mm
-    p.drawString(margin_left, y, f"Autenticação de pagamento: {recibo.stripe_charge_id}")
-    y -= 5 * mm
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 16)
+    c.drawRightString(width - 20 * mm, height - 15 * mm, "RECIBO DE PAGAMENTO")
 
-    # Cabeçalho da tabela de itens
-    p.setFont("Helvetica-Bold", 9)
-    p.drawString(margin_left, y, "Qtde")
-    p.drawString(margin_left + 20 * mm, y, "Descrição")
-    p.drawRightString(margin_right - 40 * mm, y, "Valor Unit.")
-    p.drawRightString(margin_right, y, "Total Item")
-    y -= 3 * mm
-    p.setLineWidth(0.5)
-    p.line(margin_left, y, margin_right, y)
-    y -= 4 * mm
+    c.setFont("Helvetica", 10)
+    c.setFillColor(colors.lightgrey)
+    c.drawRightString(width - 20 * mm, height - 22 * mm, f"Nº {recibo.id:06d}")
+    c.drawRightString(width - 20 * mm, height - 27 * mm, f"Emissão: {datetime.now().strftime('%d/%m/%Y')}")
 
-    p.setFont("Helvetica", 8)
+    # --- 2. DADOS DO CLIENTE E PAGAMENTO ---
+    y = height - 50 * mm
+
+    # Coluna Esquerda: Cliente
+    c.setFillColor(COR_PRIMARIA)
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(20 * mm, y, "Dados do Cliente")
+
+    c.setStrokeColor(COR_DESTAQUE)
+    c.setLineWidth(1)
+    c.line(20 * mm, y - 2 * mm, 90 * mm, y - 2 * mm)
+
+    c.setFillColor(COR_TEXTO)
+    c.setFont("Helvetica", 10)
+    y_info = y - 8 * mm
+    leading = 5 * mm
+
+    c.drawString(20 * mm, y_info, f"Nome: {recibo.nome_cliente or 'Consumidor Final'}")
+    c.drawString(20 * mm, y_info - leading, f"CPF/CNPJ: {recibo.cpf_cnpj or '---'}")
+    c.drawString(20 * mm, y_info - leading * 2, f"Email: {recibo.email_cliente or '---'}")
+
+    end_str = recibo.endereco_cliente or '---'
+    if len(end_str) > 40: end_str = end_str[:40] + "..."
+    c.drawString(20 * mm, y_info - leading * 3, f"Endereço: {end_str}")
+
+    # Coluna Direita: Detalhes do Pagamento
+    c.setFillColor(COR_PRIMARIA)
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(110 * mm, y, "Detalhes da Transação")
+
+    c.setStrokeColor(COR_DESTAQUE)
+    c.line(110 * mm, y - 2 * mm, width - 20 * mm, y - 2 * mm)
+
+    c.setFillColor(COR_TEXTO)
+    c.setFont("Helvetica", 10)
+
+    c.drawString(110 * mm, y_info, f"Pedido Ref: #{compra.id}")
+
+    # --- CORREÇÃO AQUI ---
+    # Removemos compra.forma_pagamento e usamos uma lógica segura
+    metodo_pagamento = "Mercado Pago"
+    if not compra.mercadopago_payment_id and not recibo.stripe_charge_id:
+        metodo_pagamento = "Pix / Cartão"
+
+    c.drawString(110 * mm, y_info - leading, f"Método: {metodo_pagamento}")
+    # ---------------------
+
+    status_pag = recibo.status_pagamento or 'Aprovado'
+    c.drawString(110 * mm, y_info - leading * 2, f"Status: {status_pag.upper()}")
+
+    gw_id = recibo.stripe_charge_id or compra.mercadopago_payment_id or '---'
+    c.drawString(110 * mm, y_info - leading * 3, f"ID Transação: {gw_id}")
+
+    # --- 3. TABELA DE ITENS ---
+    data = [['ITEM / DESCRIÇÃO', 'QTD', 'VALOR UNIT.', 'TOTAL']]
 
     for item in compra.itens:
-        descricao = item.descricao or ""
-        descricao_linhas = []
-        max_chars = 65
+        descricao = item.descricao
+        if len(descricao) > 60: descricao = descricao[:57] + "..."
 
-        while len(descricao) > max_chars:
-            split_point = descricao.rfind(" ", 0, max_chars)
-            split_point = split_point if split_point != -1 else max_chars
-            descricao_linhas.append(descricao[:split_point])
-            descricao = descricao[split_point:].lstrip()
-        descricao_linhas.append(descricao)
+        qtd = str(item.quantidade)
+        unit = f"R$ {item.valor_unitario:.2f}"
+        total = f"R$ {(item.valor_unitario * item.quantidade):.2f}"
 
-        line_height = 4 * mm
-        total_height = line_height * len(descricao_linhas)
+        data.append([descricao, qtd, unit, total])
 
-        # Quebra de página
-        if y - total_height < 30 * mm:
-            p.showPage()
-            y = height - 30 * mm
-            p.setFont("Helvetica", 8)
+    col_widths = [100 * mm, 20 * mm, 30 * mm, 30 * mm]
+    table = Table(data, colWidths=col_widths)
 
-        # Quantidade, valor unit e total (linha superior)
-        p.drawString(margin_left, y, str(item.quantidade))
-        p.drawRightString(margin_right - 40 * mm, y, f"R$ {item.valor_unitario:.2f}")
-        p.drawRightString(margin_right, y, f"R$ {item.valor_unitario * item.quantidade:.2f}")
+    style = TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), COR_PRIMARIA),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 10),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+        ('TOPPADDING', (0, 0), (-1, 0), 8),
+        ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+        ('FONTSIZE', (0, 1), (-1, -1), 9),
+        ('TEXTCOLOR', (0, 1), (-1, -1), COR_TEXTO),
+        ('ALIGN', (1, 0), (-1, -1), 'CENTER'),
+        ('ALIGN', (0, 0), (0, -1), 'LEFT'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, COR_CINZA_CLARO]),
+        ('LINEBELOW', (0, 0), (-1, 0), 1, COR_DESTAQUE),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.lightgrey),
+    ])
+    table.setStyle(style)
 
-        # Descrição (linhas abaixo da quantidade)
-        desc_y = y
-        for linha in descricao_linhas:
-            p.drawString(margin_left + 20 * mm, desc_y, linha)
-            desc_y -= line_height
+    y_table = y_info - leading * 6
+    w_table, h_table = table.wrapOn(c, width, height)
+    table.drawOn(c, 15 * mm, y_table - h_table)
 
-        # Linha separadora após a descrição
-        y = desc_y - 1 * mm  # pequeno espaço após a descrição
-        p.setLineWidth(0.3)
-        p.line(margin_left, y, margin_right, y)
-        y -= 3 * mm  # espaço após linha
+    # --- 4. TOTAIS ---
+    y_total = y_table - h_table - 10 * mm
 
-    # Valor total
-    y -= 10 * mm
-    p.setFont("Helvetica-Bold", 11)
-    p.drawRightString(margin_right, y, f"Valor Total: R$ {recibo.valor_total:.2f}")
+    c.setFillColor(COR_PRIMARIA)
+    c.rect(width - 70 * mm, y_total - 10 * mm, 50 * mm, 12 * mm, fill=1, stroke=0)
 
-    # Rodapé
-    y -= 20 * mm
-    p.setFont("Helvetica-Oblique", 9)
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 12)
+    c.drawRightString(width - 25 * mm, y_total - 7 * mm, f"TOTAL: R$ {recibo.valor_total:.2f}")
 
-    # Finalizar
-    p.showPage()
-    p.save()
+    # --- 5. RODAPÉ ---
+    c.setStrokeColor(colors.lightgrey)
+    c.line(20 * mm, 20 * mm, width - 20 * mm, 20 * mm)
+
+    c.setFillColor(colors.grey)
+    c.setFont("Helvetica", 8)
+    c.drawCentredString(width / 2, 15 * mm, "Obrigado por comprar na Treco.store!")
+    c.drawCentredString(width / 2, 11 * mm,
+                        "Este documento é um recibo de pagamento e não substitui nota fiscal para fins tributários.")
+
+    c.showPage()
+    c.save()
     buffer.seek(0)
 
     return send_file(
         buffer,
         as_attachment=True,
-        download_name=f"recibo_{recibo.id}.pdf",
+        download_name=f"recibo_treco_{recibo.id}.pdf",
         mimetype='application/pdf'
     )
 
@@ -3439,155 +3488,6 @@ def listar_envios_pendentes(id_cliente):
         })
 
     return jsonify(resultado), 200
-
-
-@app.route('/pagamento/processar', methods=['POST'])
-@swag_from({
-    'tags': ['Pagamento'],
-    'summary': 'Processa todos os pagamentos pendentes na tabela compra',
-    'description': 'Verifica o status dos pagamentos no Mercado Pago para todas as compras pendentes.',
-    'responses': {
-        200: {
-            'description': 'Status dos pagamentos processados',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'resultados': {
-                        'type': 'array',
-                        'items': {
-                            'type': 'object',
-                            'properties': {
-                                'id_compra': {'type': 'integer'},
-                                'status_anterior': {'type': 'string'},
-                                'novo_status': {'type': 'string'},
-                                'mensagem': {'type': 'string'}
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        401: {'description': 'Não autorizado'}
-    }
-})
-def processar_pagamentos_pendentes():
-    # Busca todas as compras pendentes
-    pendentes = Compra.query.filter_by(situacao_pagamento='pendente').all()
-    resultados = []
-
-    for compra in pendentes:
-        payment_id = compra.mercadopago_payment_id
-
-        # Se não tem ID do Mercado Pago, não tem como consultar
-        if not payment_id:
-            resultados.append({
-                'id_compra': compra.id,
-                'status_anterior': 'pendente',
-                'novo_status': 'pendente',
-                'mensagem': 'Ignorado: Pagamento não iniciado (sem payment_id)'
-            })
-            continue
-
-        try:
-            # Consulta API do Mercado Pago
-            payment_info = sdk.payment().get(payment_id)
-
-            # Verifica se a resposta é válida
-            if "response" not in payment_info or "status" not in payment_info["response"]:
-                continue
-
-            status_mp = payment_info["response"]["status"]
-            status_anterior = compra.situacao_pagamento
-            novo_status = status_anterior
-            msg = ''
-
-            if status_mp == 'approved':
-                compra.situacao_pagamento = 'aprovado'
-                db.session.add(compra)
-
-                # 1. Registra os itens processados
-                for item in compra.itens:
-                    compra_proc = CompraProcessada(
-                        id_compra=compra.id,
-                        id_cliente=compra.id_cliente,
-                        descricao=item.descricao,
-                        quantidade=item.quantidade,
-                        valor_total=item.valor_total
-                        # Correção do cálculo (item.valor_total já deve vir calculado ou qtd * unitario)
-                    )
-                    db.session.add(compra_proc)
-
-                # 2. Busca dados do Cliente e do Endereço
-                cliente = Cliente.query.get(compra.id_cliente)
-
-                # --- CORREÇÃO DO ENDEREÇO AQUI ---
-                endereco_formatado = "Endereço não encontrado"
-                if compra.id_endereco:
-                    end_obj = Endereco.query.get(compra.id_endereco)
-                    if end_obj:
-                        endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
-                        if end_obj.complemento:
-                            endereco_formatado += f" - {end_obj.complemento}"
-                        endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
-                # ---------------------------------
-
-                nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Desconhecido"
-                cpf_cnpj = cliente.cpfCnpj if cliente else None
-                email_cliente = cliente.email if cliente else None
-
-                # 3. Gera o Recibo
-                recibo = Recibo(
-                    id_compra=compra.id,
-                    id_cliente=compra.id_cliente,
-                    valor_total=round(compra.valor_total(), 2),  # Assumindo que seu model tem esse método helper
-                    stripe_charge_id=payment_id,
-                    status_pagamento=status_mp,
-                    cpf_cnpj=cpf_cnpj,
-                    nome_cliente=nome_completo,
-                    endereco_cliente=endereco_formatado,  # Usa o endereço formatado corretamente
-                    email_cliente=email_cliente,
-                )
-                db.session.add(recibo)
-
-                # Commit final da transação de aprovação
-                db.session.commit()
-
-                novo_status = 'aprovado'
-                msg = 'Pagamento confirmado e compra registrada com sucesso.'
-
-            elif status_mp == 'pending' or status_mp == 'in_process':
-                novo_status = 'pendente'
-                msg = 'Pagamento ainda pendente no Mercado Pago.'
-                # Não precisa alterar nada no banco
-
-            elif status_mp in ['rejected', 'cancelled']:
-                compra.situacao_pagamento = 'negado'
-                db.session.add(compra)
-                db.session.commit()
-                novo_status = 'negado'
-                msg = f'Pagamento recusado/cancelado pelo Mercado Pago (Status: {status_mp}).'
-
-            else:
-                # Outros status desconhecidos
-                msg = f'Status desconhecido: {status_mp}'
-
-            resultados.append({
-                'id_compra': compra.id,
-                'status_anterior': status_anterior,
-                'novo_status': novo_status,
-                'mensagem': msg
-            })
-
-        except Exception as e:
-            db.session.rollback()
-            resultados.append({
-                'id_compra': compra.id,
-                'status_anterior': 'pendente',
-                'novo_status': 'erro',
-                'mensagem': f'Erro ao processar: {str(e)}'
-            })
-
-    return jsonify({'resultados': resultados})
 
 
 @app.route('/admin/dashboard/vendas', methods=['GET'])
@@ -5070,60 +4970,145 @@ def login_google():
 def mercadopago_webhook():
     data = request.get_json()
 
-
+    # Identifica o tipo de notificação
     topic = data.get('type') or data.get('topic')
     resource_id = data.get('data', {}).get('id')
 
     if topic == 'payment':
-        print(f"Recebi notificação de pagamento ID: {resource_id}")
+        print(f"🔔 Webhook: Recebi notificação de pagamento ID: {resource_id}")
 
         try:
+            # 1. Consulta o status atualizado na API do Mercado Pago
             payment_response = sdk.payment().get(resource_id)
+
+            if "response" not in payment_response:
+                print("❌ Erro: Resposta inválida do SDK Mercado Pago.")
+                return jsonify({'status': 'ignored'}), 200
+
             payment_data = payment_response["response"]
+            status_mp = payment_data['status']
+            pedido_ref = payment_data.get('external_reference')  # O REF da compra (ex: id visual)
 
-            if payment_data['status'] == 'approved':
+            if not pedido_ref:
+                print("⚠️ Aviso: Pagamento sem external_reference. Tentando ignorar.")
+                return jsonify({'status': 'ignored'}), 200
 
-                pedido_id_str = payment_data.get('external_reference')
+            # 2. Busca a compra no banco
+            # Tenta buscar pelo REF (string visual) ou fallback para ID se for numérico
+            compra = Compra.query.filter_by(ref=str(pedido_ref)).first()
 
-                if pedido_id_str:
+            if not compra and str(pedido_ref).isdigit():
+                compra = Compra.query.get(int(pedido_ref))
 
-                    compra = Compra.query.filter_by(ref=pedido_id_str).first()
+            if not compra:
+                print(f"❌ Erro: Compra ref '{pedido_ref}' não encontrada no banco.")
+                return jsonify({'status': 'error', 'message': 'Compra not found'}), 200
 
-                    if compra:
-                        if compra.situacao_pagamento != 'aprovado':
-                            compra.situacao_pagamento = 'aprovado'
-                            compra.mercadopago_payment_id = str(resource_id)
-                            db.session.commit()
-                            print(f"Compra #{compra.id} atualizada para Aprovado.")
+            # ---------------------------------------------------------
+            # CENÁRIO 1: PAGAMENTO APROVADO
+            # ---------------------------------------------------------
+            if status_mp == 'approved':
 
+                # Verificação de Idempotência: Se já estiver aprovado, não faz nada para não duplicar recibo/itens
+                if compra.situacao_pagamento == 'aprovado':
+                    print(f"ℹ️ Compra #{compra.id} já estava aprovada. Ignorando duplicidade.")
+                    return jsonify({'status': 'ok'}), 200
 
-                        email_destino = compra.email
+                print(f"✅ Pagamento Aprovado para Compra #{compra.id}. Processando...")
 
-                        valor_total = compra.valor_total()
+                # A. Atualiza Status
+                compra.situacao_pagamento = 'aprovado'
+                compra.mercadopago_payment_id = str(resource_id)
+                db.session.add(compra)
 
-                        payload_email = {
-                            "tipo": "compra",
-                            "email": email_destino,
-                            "pedido_id": compra.id,
-                            "valor": valor_total
-                        }
+                # B. Registra os Itens Processados (Lógica trazida do endpoint manual)
+                for item in compra.itens:
+                    compra_proc = CompraProcessada(
+                        id_compra=compra.id,
+                        id_cliente=compra.id_cliente,
+                        descricao=item.descricao,
+                        quantidade=item.quantidade,
+                        valor_total=item.valor_total,
+                        # Campos novos de envio iniciam vazios
+                        rastreamento=None,
+                        prazo_entrega=None
+                    )
+                    db.session.add(compra_proc)
 
-                        url_email = f"{request.host_url}api/notificacoes/email"
+                # C. Formata Endereço (Lógica trazida do endpoint manual)
+                endereco_formatado = "Endereço não encontrado"
+                if compra.id_endereco:
+                    end_obj = Endereco.query.get(compra.id_endereco)
+                    if end_obj:
+                        endereco_formatado = f"{end_obj.rua}, {end_obj.numero}"
+                        if end_obj.complemento:
+                            endereco_formatado += f" - {end_obj.complemento}"
+                        endereco_formatado += f", {end_obj.cidade}/{end_obj.estado} - {end_obj.cep}"
 
-                        try:
-                            requests.post(url_email, json=payload_email, timeout=5)
-                            print(f"E-mail de confirmação enviado para {email_destino}")
-                        except Exception as e_mail:
-                            print(f"Falha ao chamar serviço de email: {e_mail}")
+                # D. Busca dados do Cliente
+                cliente = Cliente.query.get(compra.id_cliente)
+                nome_completo = f"{cliente.nome} {cliente.sobrenome}" if cliente else "Cliente Desconhecido"
+                cpf_cnpj = cliente.cpfCnpj if cliente else None
+                email_cliente = cliente.email if cliente else None
 
-                    else:
-                        print(f"Erro: Compra #{compra.id} não encontrada no banco.")
-                else:
-                    print("Erro: external_reference inválido ou ausente no pagamento.")
+                # E. Gera o Recibo (Lógica trazida do endpoint manual)
+                recibo = Recibo(
+                    id_compra=compra.id,
+                    id_cliente=compra.id_cliente,
+                    valor_total=round(compra.valor_total(), 2),
+                    stripe_charge_id=str(resource_id),  # Usando campo stripe para guardar ID do MP
+                    status_pagamento=status_mp,
+                    cpf_cnpj=cpf_cnpj,
+                    nome_cliente=nome_completo,
+                    endereco_cliente=endereco_formatado,
+                    email_cliente=email_cliente,
+                    data_emissao=datetime.now()  # Importante importar datetime
+                )
+                db.session.add(recibo)
+
+                # Salva tudo no banco de uma vez
+                db.session.commit()
+                print(f"💾 Banco de dados atualizado: Status, Recibo e Itens criados.")
+
+                # F. Envia E-mail (Disparo assíncrono/interno)
+                try:
+                    payload_email = {
+                        "tipo": "compra",  # Template de sucesso
+                        "email": email_cliente,
+                        "pedido_id": compra.ref,  # ID Visual
+                        "valor": compra.valor_total()
+                    }
+                    url_email = f"{request.host_url}api/notificacoes/email"
+                    requests.post(url_email, json=payload_email, timeout=5)
+                    print(f"📧 E-mail de confirmação enviado para {email_cliente}")
+                except Exception as e_mail:
+                    print(f"⚠️ Falha ao chamar serviço de email: {e_mail}")
+
+            # ---------------------------------------------------------
+            # CENÁRIO 2: PAGAMENTO REJEITADO/CANCELADO
+            # ---------------------------------------------------------
+            elif status_mp in ['rejected', 'cancelled']:
+                if compra.situacao_pagamento != 'negado':
+                    compra.situacao_pagamento = 'negado'
+                    db.session.add(compra)
+                    db.session.commit()
+                    print(f"❌ Pagamento recusado. Compra #{compra.id} marcada como Negada.")
+
+                    # Opcional: Enviar e-mail de falha aqui se desejar
+
+            # ---------------------------------------------------------
+            # CENÁRIO 3: PENDENTE (Pix gerado, boleto impresso, etc)
+            # ---------------------------------------------------------
+            elif status_mp == 'pending':
+                # Apenas loga, não precisa alterar nada no banco ainda
+                print(f"⏳ Pagamento pendente para Compra #{compra.id}.")
 
         except Exception as e:
-            print(f"Erro crítico no webhook: {e}")
-            return jsonify({'status': 'ok', 'error': str(e)}), 200
+            db.session.rollback()
+            print(f"🔥 Erro crítico no webhook: {e}")
+            import traceback
+            traceback.print_exc()
+            return jsonify({'status': 'error', 'error': str(e)}), 200
 
     return jsonify({'status': 'ok'}), 200
 
@@ -5611,81 +5596,81 @@ def checkout_simulacao(cliente_id_token):
 
 
 @app.route("/api/notificacoes/email", methods=["POST"])
-@swag_from({
-    'tags': ['Notificações'],
-    'summary': 'Disparar Emails Transacionais',
-    'description': 'Envia emails baseados em templates. Os campos necessários no corpo variam conforme o "tipo" escolhido.',
-    'parameters': [
-        {
-            'name': 'body',
-            'in': 'body',
-            'required': True,
-            'schema': {
-                'type': 'object',
-                'required': ['email', 'tipo'],
-                'properties': {
-                    'email': {
-                        'type': 'string',
-                        'example': 'cliente@teste.com',
-                        'description': 'Email do destinatário'
-                    },
-                    'tipo': {
-                        'type': 'string',
-                        'enum': ['reset_senha', 'compra', 'promocao'],
-                        'description': 'Define qual template de email será usado.',
-                        'example': 'compra'
-                    },
-                    # Campos condicionais
-                    'link': {
-                        'type': 'string',
-                        'description': '[Condicional] Obrigatório se tipo="reset_senha". URL para recuperação.',
-                        'example': 'https://loja.com/reset?token=xyz'
-                    },
-                    'pedido_id': {
-                        'type': 'integer',
-                        'description': '[Condicional] Obrigatório se tipo="compra". ID do pedido gerado.',
-                        'example': 2045
-                    },
-                    'valor': {
-                        'type': 'number',
-                        'description': '[Condicional] Obrigatório se tipo="compra". Valor total.',
-                        'example': 159.90
-                    },
-                    'titulo': {
-                        'type': 'string',
-                        'description': '[Opcional] Usado se tipo="promocao". Assunto do email.',
-                        'example': 'Oferta Relâmpago!'
-                    },
-                    'mensagem': {
-                        'type': 'string',
-                        'description': '[Condicional] Obrigatório se tipo="promocao". Corpo do texto.',
-                        'example': 'Aproveite 10% OFF hoje.'
-                    }
-                }
-            }
-        }
-    ],
-    'responses': {
-        200: {
-            'description': 'Email enviado com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'status': {'type': 'string', 'example': 'Email enviado com sucesso'}
-                }
-            }
-        },
-        400: {
-            'description': 'Erro de validação (Campos faltando para o tipo selecionado)',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'erro': {'type': 'string', 'example': 'Dados obrigatórios ausentes'}
-                }
-            }
-        }
-    }
-})
+# @swag_from({
+#     'tags': ['Notificações'],
+#     'summary': 'Disparar Emails Transacionais',
+#     'description': 'Envia emails baseados em templates. Os campos necessários no corpo variam conforme o "tipo" escolhido.',
+#     'parameters': [
+#         {
+#             'name': 'body',
+#             'in': 'body',
+#             'required': True,
+#             'schema': {
+#                 'type': 'object',
+#                 'required': ['email', 'tipo'],
+#                 'properties': {
+#                     'email': {
+#                         'type': 'string',
+#                         'example': 'cliente@teste.com',
+#                         'description': 'Email do destinatário'
+#                     },
+#                     'tipo': {
+#                         'type': 'string',
+#                         'enum': ['reset_senha', 'compra', 'promocao'],
+#                         'description': 'Define qual template de email será usado.',
+#                         'example': 'compra'
+#                     },
+#                     # Campos condicionais
+#                     'link': {
+#                         'type': 'string',
+#                         'description': '[Condicional] Obrigatório se tipo="reset_senha". URL para recuperação.',
+#                         'example': 'https://loja.com/reset?token=xyz'
+#                     },
+#                     'pedido_id': {
+#                         'type': 'integer',
+#                         'description': '[Condicional] Obrigatório se tipo="compra". ID do pedido gerado.',
+#                         'example': 2045
+#                     },
+#                     'valor': {
+#                         'type': 'number',
+#                         'description': '[Condicional] Obrigatório se tipo="compra". Valor total.',
+#                         'example': 159.90
+#                     },
+#                     'titulo': {
+#                         'type': 'string',
+#                         'description': '[Opcional] Usado se tipo="promocao". Assunto do email.',
+#                         'example': 'Oferta Relâmpago!'
+#                     },
+#                     'mensagem': {
+#                         'type': 'string',
+#                         'description': '[Condicional] Obrigatório se tipo="promocao". Corpo do texto.',
+#                         'example': 'Aproveite 10% OFF hoje.'
+#                     }
+#                 }
+#             }
+#         }
+#     ],
+#     'responses': {
+#         200: {
+#             'description': 'Email enviado com sucesso',
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'status': {'type': 'string', 'example': 'Email enviado com sucesso'}
+#                 }
+#             }
+#         },
+#         400: {
+#             'description': 'Erro de validação (Campos faltando para o tipo selecionado)',
+#             'schema': {
+#                 'type': 'object',
+#                 'properties': {
+#                     'erro': {'type': 'string', 'example': 'Dados obrigatórios ausentes'}
+#                 }
+#             }
+#         }
+#     }
+# })
 def notificar_email():
     data = request.json
 
@@ -5758,20 +5743,97 @@ def notificar_email():
             """
 
 
+
     elif tipo == "compra":
+
+        from models import Compra  # Importação necessária
 
         pedido_id = data.get('pedido_id')
 
-        valor = data.get('valor')
+        # Validação básica
 
-        if not pedido_id or not valor:
-            return jsonify({"erro": "Pedido e Valor obrigatórios para compra"}), 400
+        if not pedido_id:
+            return jsonify({"erro": "ID do pedido é obrigatório"}), 400
 
-        assunto = f"Pedido #{pedido_id} Confirmado! - Treco.store"
+        # 1. BUSCAR A COMPRA E OS ITENS NO BANCO
 
-        # Formatar valor para moeda brasileira (opcional, mas recomendado visualmente)
+        # Tenta buscar pelo ID numérico direto
 
-        valor_formatado = f"{float(valor):.2f}".replace('.', ',')
+        compra = Compra.query.get(pedido_id)
+
+        # Se não achar por ID, tenta pelo REF (caso seu sistema use string no payload)
+
+        if not compra:
+            compra = Compra.query.filter_by(ref=str(pedido_id)).first()
+
+        if not compra:
+            return jsonify({"erro": "Compra não encontrada no banco."}), 404
+
+        # Define o e-mail de destino (prioridade: payload > banco)
+
+        email_destino = data.get('email') or compra.email
+
+        # Pega o valor total (prioridade: banco > payload)
+
+        # Assumindo que seu model Compra tem um método ou campo valor_total
+
+        valor_bruto = compra.valor_total() if hasattr(compra, 'valor_total') and callable(
+            compra.valor_total) else compra.valor_total
+
+        valor_total_fmt = f"{float(valor_bruto):.2f}".replace('.', ',')
+
+        # 2. GERAR O HTML DOS ITENS (Dinâmico do Banco)
+
+        itens_html = ""
+
+        # 'compra.itens' é o relacionamento SQLAlchemy com a tabela ItemCompra
+
+        for item in compra.itens:
+            # Proteção caso algum campo seja None
+
+            descricao = item.descricao or "Produto sem nome"
+
+            qtd = item.quantidade or 1
+
+            v_total_item = float(item.valor_total or 0)
+
+            v_total_item_fmt = f"{v_total_item:.2f}".replace('.', ',')
+
+            # Estilo zebra ou simples para a linha
+
+            itens_html += f"""
+
+                <tr>
+
+                    <td style="padding: 12px 10px; border-bottom: 1px solid #eeeeee; color: #555; font-size: 14px;">
+
+                        {descricao}
+
+                    </td>
+
+                    <td style="padding: 12px 10px; border-bottom: 1px solid #eeeeee; color: #555; font-size: 14px; text-align: center;">
+
+                        {qtd}
+
+                    </td>
+
+                    <td style="padding: 12px 10px; border-bottom: 1px solid #eeeeee; color: #333; font-size: 14px; font-weight: bold; text-align: right;">
+
+                        R$ {v_total_item_fmt}
+
+                    </td>
+
+                </tr>
+
+                """
+
+        # 3. MONTAGEM DO E-MAIL
+
+        # Usamos compra.ref para exibir no título (ID visual), se existir, senão usa o ID numérico
+
+        titulo_pedido = compra.ref if hasattr(compra, 'ref') and compra.ref else compra.id
+
+        assunto = f"Pedido #{titulo_pedido} Confirmado! - Treco.store"
 
         html = f"""
 
@@ -5788,6 +5850,7 @@ def notificar_email():
                         <td align="center" style="padding: 20px;">
 
                             <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+
 
                                 <tr>
 
@@ -5808,54 +5871,59 @@ def notificar_email():
 
                                         <p style="color: #666666; font-size: 16px; line-height: 1.5; text-align: center;">
 
-                                            Olá! Seu pedido foi processado com sucesso e já estamos preparando tudo por aqui.
+                                            Obrigado! Seu pedido <strong>#{titulo_pedido}</strong> foi confirmado. Segue o resumo abaixo:
 
                                         </p>
 
 
-                                        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top: 30px; background-color: #f8f9fa; border-radius: 8px; border: 1px solid #eeeeee;">
+                                        <div style="margin-top: 30px;">
 
-                                            <tr>
+                                            <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border: 1px solid #eeeeee; border-radius: 8px; overflow: hidden;">
 
-                                                <td style="padding: 20px;">
+                                                <thead>
 
-                                                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                                                    <tr style="background-color: #f8f9fa;">
 
-                                                        <tr>
+                                                        <th style="padding: 10px; text-align: left; color: #999; font-size: 12px; text-transform: uppercase;">Item</th>
 
-                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold;">Número do Pedido</td>
+                                                        <th style="padding: 10px; text-align: center; color: #999; font-size: 12px; text-transform: uppercase;">Qtd</th>
 
-                                                            <td style="color: #999999; font-size: 12px; text-transform: uppercase; font-weight: bold; text-align: right;">Valor Total</td>
+                                                        <th style="padding: 10px; text-align: right; color: #999; font-size: 12px; text-transform: uppercase;">Total</th>
 
-                                                        </tr>
+                                                    </tr>
 
-                                                        <tr>
+                                                </thead>
 
-                                                            <td style="color: #333333; font-size: 24px; font-weight: bold; padding-top: 5px;">#{pedido_id}</td>
+                                                <tbody>
 
-                                                            <td style="color: #00f3ff; font-size: 24px; font-weight: bold; padding-top: 5px; text-align: right; text-shadow: 0 0 1px rgba(0,0,0,0.1);">R$ {valor_formatado}</td>
+                                                    {itens_html}
 
-                                                        </tr>
+                                                </tbody>
 
-                                                    </table>
+                                                <tfoot>
 
-                                                </td>
+                                                    <tr>
 
-                                            </tr>
+                                                        <td colspan="2" style="padding: 15px 10px; text-align: right; color: #333; font-weight: bold; font-size: 14px; border-top: 2px solid #eee;">TOTAL GERAL</td>
 
-                                        </table>
+                                                        <td style="padding: 15px 10px; text-align: right; color: #00f3ff; font-weight: bold; font-size: 18px; border-top: 2px solid #eee;">
+
+                                                            R$ {valor_total_fmt}
+
+                                                        </td>
+
+                                                    </tr>
+
+                                                </tfoot>
+
+                                            </table>
+
+                                        </div>
 
 
-                                        <p style="color: #666666; font-size: 14px; margin-top: 30px; text-align: center;">
+                                        <div style="text-align: center; margin-top: 40px;">
 
-                                            Você pode acompanhar o status da entrega acessando sua conta em nosso site.
-
-                                        </p>
-
-
-                                        <div style="text-align: center; margin-top: 20px;">
-
-                                            <a href="https://treco.store/minhas-compras" style="background-color: #2d3446; color: #ffffff; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 14px;">VER MEUS PEDIDOS</a>
+                                            <a href="https://treco.store/minhas-compras" style="background-color: #2d3446; color: #ffffff; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 5px; font-size: 14px;">ACOMPANHAR PEDIDO</a>
 
                                         </div>
 
@@ -5868,9 +5936,195 @@ def notificar_email():
 
                                     <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
 
-                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+                                        <p style="color: #aaaaaa; font-size: 12px; margin: 0;">Treco.store</p>
 
-                                            Obrigado por comprar na Treco.store!
+                                    </td>
+
+                                </tr>
+
+                            </table>
+
+                        </td>
+
+                    </tr>
+
+                </table>
+
+            </body>
+
+            </html>
+
+            """
+
+
+    elif tipo == "promocao":
+
+        # 1. Extração de Dados com Defaults Inteligentes
+
+        titulo = data.get('titulo', 'Você não pode perder isso! 🚀')
+
+        mensagem = data.get('mensagem')
+
+        cupom = data.get('cupom')  # Opcional
+
+        imagem_url = data.get('imagem_url')  # Opcional (Banner)
+
+        link_acao = data.get('link', 'https://treco.store')
+
+        texto_botao = data.get('texto_botao', 'VER OFERTA AGORA')
+
+        # 2. Validações
+
+        if not mensagem:
+            return jsonify({"erro": "Mensagem é obrigatória para promoção"}), 400
+
+        # É fundamental validar o e-mail em campanhas manuais
+
+        if not data.get('email'):
+            return jsonify({"erro": "E-mail do destinatário obrigatório"}), 400
+
+        assunto = f"🔥 {titulo} - Treco.store"
+
+        # 3. Construção dos Blocos Opcionais (Imagem e Cupom)
+
+        html_imagem = ""
+
+        if imagem_url:
+            html_imagem = f"""
+
+                <tr>
+
+                    <td align="center" style="padding: 0; background-color: #0f1016;">
+
+                        <a href="{link_acao}" target="_blank">
+
+                            <img src="{imagem_url}" alt="Banner Promocional" width="600" style="display: block; width: 100%; max-width: 600px; border: 0; height: auto;" />
+
+                        </a>
+
+                    </td>
+
+                </tr>
+
+                """
+
+        html_cupom = ""
+
+        if cupom:
+            html_cupom = f"""
+
+                <div style="margin: 30px 0; text-align: center;">
+
+                    <p style="color: #9ca3af; font-size: 13px; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px;">Use o cupom no checkout:</p>
+
+                    <div style="background-color: rgba(0, 243, 255, 0.1); border: 2px dashed #00f3ff; color: #00f3ff; padding: 15px 30px; font-size: 24px; font-weight: bold; display: inline-block; border-radius: 8px; font-family: 'Courier New', monospace; letter-spacing: 2px; cursor: text;">
+
+                        {cupom}
+
+                    </div>
+
+                </div>
+
+                """
+
+        # 4. HTML Final (Dark Mode Premium)
+
+        html = f"""
+
+            <!DOCTYPE html>
+
+            <html>
+
+            <head>
+
+                <meta charset="UTF-8">
+
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+                <title>{titulo}</title>
+
+            </head>
+
+            <body style="margin: 0; padding: 0; background-color: #050510; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;">
+
+                <table width="100%" border="0" cellspacing="0" cellpadding="0">
+
+                    <tr>
+
+                        <td align="center" style="padding: 40px 10px;">
+
+                            <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #0f1016; border-radius: 16px; overflow: hidden; box-shadow: 0 20px 50px rgba(0,0,0,0.5); border: 1px solid #1f2937;">
+
+
+                                <tr>
+
+                                    <td align="center" style="padding: 30px; border-bottom: 1px solid #1f2937; background: linear-gradient(180deg, #13141f 0%, #0f1016 100%);">
+
+                                        <h1 style="color: #ffffff; margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px;">
+
+                                            Treco<span style="color: #00f3ff;">.store</span>
+
+                                        </h1>
+
+                                    </td>
+
+                                </tr>
+
+
+                                {html_imagem}
+
+
+                                <tr>
+
+                                    <td style="padding: 40px 30px; text-align: center;">
+
+
+                                        <h2 style="color: #ffffff; font-size: 28px; margin-top: 0; margin-bottom: 15px; line-height: 1.2;">
+
+                                            {titulo}
+
+                                        </h2>
+
+
+                                        <p style="color: #9ca3af; font-size: 16px; line-height: 1.6; margin-bottom: 20px;">
+
+                                            {mensagem}
+
+                                        </p>
+
+
+                                        {html_cupom}
+
+
+                                        <div style="margin-top: 40px; margin-bottom: 10px;">
+
+                                            <a href="{link_acao}" target="_blank" style="background: linear-gradient(90deg, #00f3ff 0%, #00a8ff 100%); color: #000000; padding: 18px 40px; text-decoration: none; font-weight: 800; border-radius: 50px; font-size: 16px; display: inline-block; box-shadow: 0 0 20px rgba(0, 243, 255, 0.4); text-transform: uppercase;">
+
+                                                {texto_botao}
+
+                                            </a>
+
+                                        </div>
+
+
+                                    </td>
+
+                                </tr>
+
+
+                                <tr>
+
+                                    <td style="background-color: #0a0a0f; padding: 25px; text-align: center; border-top: 1px solid #1f2937;">
+
+                                        <p style="color: #4b5563; font-size: 12px; margin: 0; line-height: 1.5;">
+
+                                            Esta oferta é válida por tempo limitado.<br>
+
+                                        </p>
+
+                                        <p style="color: #4b5563; font-size: 12px; margin-top: 10px;">
+
+                                            © 2026 Treco.store | Impressão 3D & Personalizados
 
                                         </p>
 
@@ -5891,13 +6145,6 @@ def notificar_email():
             </html>
 
             """
-
-    elif tipo == "promocao":
-        mensagem = data.get('mensagem')
-        if not mensagem:
-            return jsonify({"erro": "Mensagem obrigatória para promocao"}), 400
-        assunto = data.get("titulo", "Promoção especial")
-        html = f"""<h2>{assunto}</h2><p>{mensagem}</p>"""
 
     elif tipo == "envio":
         from sqlalchemy import or_, and_
