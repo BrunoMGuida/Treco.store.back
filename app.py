@@ -18,7 +18,7 @@ from flask_cors import CORS
 import bcrypt
 from flask import Flask, send_from_directory
 from flasgger import Swagger, swag_from
-from datetime import timezone
+from datetime import timezone, timedelta
 from io import BytesIO
 
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -46,7 +46,8 @@ from concurrent.futures import ThreadPoolExecutor
 from email_service import enviar_email
 from extensions import db, token_requerido, gerar_token, SECRET_KEY
 from models import Compra, Cliente, Endereco, ItemCompra, Produto, gerar_ref_unico, CompraProcessada, Recibo, \
-    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D, FreteEstado
+    ProdutoImagem, Categoria, Comentario, Estorno, Avaliacao, ProdutoVariacao, Simulacao3D, FreteEstado, \
+    ConfiguracaoFrete
 from modulo_cupons import cupons_bp, CupomService
 
 load_dotenv()
@@ -71,6 +72,11 @@ CONSTANTES = {
     "CUSTO_HORA_OPERADOR": 10,
     "MARGEM_LUCRO": 60
 }
+
+URL_ME_AUTH = "https://melhorenvio.com.br/oauth/token"
+URL_ME_CALC = "https://melhorenvio.com.br/api/v2/me/shipment/calculate"
+CEP_ORIGEM_LOJA = "72583500"
+
 sdk = mercadopago.SDK(access_token)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 BASE_DIR = os.getcwd()
@@ -126,12 +132,10 @@ prefix_distances = {
     ("72", "67"): 1850,    # Brasília - Natal (RN)
 }
 
-
-
-
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
-
 UPLOAD_FOLDER = os.path.join(os.getcwd(), 'static', 'uploads')
+APP_ID = os.getenv("APP_ID")
+APP_SECRET = os.getenv("APP_SECRET")
 
 
 
@@ -3800,6 +3804,82 @@ def admin_dashboard_vendas_pendentes(authenticated_cliente_id):
     return jsonify(dashboard_data), 200
 
 
+def gerenciar_token():
+    """Verifica se o token venceu e renova se necessário"""
+    config = ConfiguracaoFrete.query.first()
+
+    if not config:
+        raise Exception("Nenhum token cadastrado no banco!")
+
+    if config.expira_em < datetime.now() + timedelta(hours=2):
+        try:
+            payload = {
+                "grant_type": "refresh_token",
+                "client_id": APP_ID,
+                "client_secret": APP_SECRET,
+                "refresh_token": config.refresh_token
+            }
+            response = requests.post(URL_ME_AUTH, json=payload, timeout=10)
+            data = response.json()
+
+            if "access_token" not in data:
+                raise Exception("Falha ao renovar token")
+
+            # Atualiza no Banco
+            config.access_token = data['access_token']
+            config.refresh_token = data['refresh_token']
+            # O token dura 30 dias, mas vamos renovar a cada 25 por segurança
+            config.expira_em = datetime.now() + timedelta(days=25)
+            db.session.commit()
+
+        except Exception as e:
+            # Se falhar a renovação, loga o erro mas tenta usar o velho mesmo
+            print(f"ERRO CRÍTICO NA RENOVAÇÃO: {e}")
+
+    return config.access_token
+
+
+def calcular_frete_melhor_envio(cep_destino, peso, altura, largura, comprimento, valor_seguro):
+    """Tenta calcular no Melhor Envio via API"""
+    try:
+        token = gerenciar_token()
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        }
+
+        payload = {
+            "from": {"postal_code": CEP_ORIGEM_LOJA},
+            "to": {"postal_code": cep_destino},
+            "products": [
+                {
+                    "id": "item1",  # ID genérico
+                    "width": largura,
+                    "height": altura,
+                    "length": comprimento,
+                    "weight": peso,
+                    "insurance_value": valor_seguro,
+                    "quantity": 1
+                }
+            ],
+            "options": {
+                "receipt": False,  # Aviso de recebimento (custo extra)
+                "own_hand": False  # Mão própria (custo extra)
+            }
+        }
+
+        # Timeout curto (3s). Se demorar, aborta e vai pro fallback.
+        response = requests.post(URL_ME_CALC, json=payload, headers=headers, timeout=3)
+        response.raise_for_status()
+
+        return response.json()
+
+    except Exception as e:
+        print(f"Melhor Envio falhou: {e}. Usando tabela local.")
+        return None  # Retorna None para ativar o Plano B
+
 def obter_uf_pelo_cep(cep):
     """
     Identifica a UF baseada na faixa de CEP do Brasil.
@@ -3840,84 +3920,105 @@ def obter_uf_pelo_cep(cep):
 
     return None
 
+
 @app.route("/frete", methods=["GET"])
 @token_requerido
-@swag_from({
-    'tags': ['Frete'],
-    'parameters': [
-        {
-            'name': 'Authorization',
-            'in': 'header',
-            'type': 'string',
-            'required': True,
-            'description': 'Token JWT no formato: Bearer <token>'
-        },
-        {'name': 'cep_origem', 'in': 'query', 'type': 'string', 'required': True},
-        {'name': 'cep_destino', 'in': 'query', 'type': 'string', 'required': True},
-        {'name': 'peso', 'in': 'query', 'type': 'number', 'required': False, 'description': 'Peso da encomenda (kg)'}
-    ],
-    'responses': {
-        200: {'description': 'Cálculo de frete baseado na tabela de estados'},
-        400: {'description': 'CEPs inválidos ou rota não cadastrada'}
-    }
-})
-def calcular_frete(id_cliente):
-    cep_origem = request.args.get("cep_origem")
+def endpoint_frete(id_cliente):
     cep_destino = request.args.get("cep_destino")
 
+    if not cep_destino:
+        return jsonify({"erro": "CEP destino obrigatório"}), 400
+
     try:
-        peso = float(request.args.get("peso", 1.0))
+        peso = float(request.args.get("peso", 0.3))
+        altura = float(request.args.get("altura", 6.0))
+        largura = float(request.args.get("largura", 12.0))
+        comprimento = float(request.args.get("comprimento", 18.0))
+        valor_prod = float(request.args.get("valor", 80.0))
+
     except ValueError:
-        return jsonify({"erro": "Peso inválido"}), 400
+        return jsonify({"erro": "Parâmetros de dimensão inválidos"}), 400
 
-    if not cep_origem or not cep_destino:
-        return jsonify({"erro": "Informe os dois CEPs"}), 400
+    # ---------------------------------------------------------
+    # 2. TENTATIVA A: MELHOR ENVIO (API Real)
+    # ---------------------------------------------------------
+    try:
+        resultado_api = calcular_frete_melhor_envio(
+            cep_destino=cep_destino,
+            peso=peso,
+            altura=altura,
+            largura=largura,
+            comprimento=comprimento,
+            valor_seguro=valor_prod
+        )
 
-    # 2. Descobrir UFs
-    uf_origem = obter_uf_pelo_cep(cep_origem)
+        if resultado_api:
+            opcoes_dict = {}
+
+            for frete in resultado_api:
+                if "error" in frete:
+                    continue
+
+                servico_completo = f"{frete['company']['name']} {frete['name']}"
+
+                opcoes_dict[servico_completo.upper()] = {
+                    "transportadora": frete['company']['name'],
+                    "servico": servico_completo,
+                    "valor": float(frete['price']),
+                    "prazo": f"{frete['delivery_time']} dias úteis",
+                    "imagem": frete['company']['picture']
+                }
+
+
+            if opcoes_dict:
+                return jsonify(opcoes_dict), 200
+
+    except Exception as e:
+        print(f"Erro no Melhor Envio (Usando Fallback): {e}")
+        # Se der erro, o código continua para baixo (Fallback)
+
+    # ---------------------------------------------------------
+    # 3. TENTATIVA B: FALLBACK (Sua lógica antiga do Banco)
+    # ---------------------------------------------------------
+    # O código só chega aqui se o 'return' lá de cima não for executado
+
+    print("Iniciando Fallback Local...")
+    uf_origem = "DF"
     uf_destino = obter_uf_pelo_cep(cep_destino)
 
-    if not uf_origem or not uf_destino:
-        return jsonify({"erro": "CEP inválido ou fora da área de cobertura."}), 400
+    if not uf_destino:
+        return jsonify({"erro": "CEP Inválido ou fora da área de cobertura."}), 400
 
-    # 3. Consultar Tabela no Banco de Dados
     regra_frete = FreteEstado.query.filter_by(
         uf_origem=uf_origem,
         uf_destino=uf_destino,
         ativo=True
     ).first()
 
-    # 4. Fallback (Opcional): Se não achar a regra específica, busca uma regra geral para o destino
-    if not regra_frete:
-        # Tenta achar uma regra 'qualquer origem' -> 'destino' se você usar '*' no banco
-        # Ou retorna erro. Aqui retornaremos erro para forçar o cadastro correto.
-        return jsonify({
-            "erro": f"Rota de {uf_origem} para {uf_destino} não parametrizada.",
-            "acao": "Contate o administrador para cadastrar essa rota na tabela FreteEstado."
-        }), 400
+    if regra_frete:
+        total_pac = regra_frete.pac_valor_base + (peso * regra_frete.pac_valor_kg)
+        total_sedex = regra_frete.sedex_valor_base + (peso * regra_frete.sedex_valor_kg)
 
-    # 5. Calcular Preço Final
-    # Fórmula: Base + (Peso * Preço por KG)
-    total_pac = regra_frete.pac_valor_base + (peso * regra_frete.pac_valor_kg)
-    total_sedex = regra_frete.sedex_valor_base + (peso * regra_frete.sedex_valor_kg)
-
-    response = {
-        "origem": uf_origem,
-        "destino": uf_destino,
-        "peso_calculado": peso,
-        "PAC": {
-            "valor": round(total_pac, 2),
-            "prazo": f"{regra_frete.pac_prazo_dias} dias úteis",
-            "tipo": "Normal"
-        },
-        "SEDEX": {
-            "valor": round(total_sedex, 2),
-            "prazo": f"{regra_frete.sedex_prazo_dias} dias úteis",
-            "tipo": "Expresso"
+        response_fallback = {
+            "PAC": {
+                "transportadora": "Correios",
+                "servico": "PAC",
+                "valor": round(total_pac, 2),
+                "prazo": f"{regra_frete.pac_prazo_dias} dias (Estimado)",
+                "imagem": ""
+            },
+            "SEDEX": {
+                "transportadora": "Correios",
+                "servico": "SEDEX",
+                "valor": round(total_sedex, 2),
+                "prazo": f"{regra_frete.sedex_prazo_dias} dias (Estimado)",
+                "imagem": ""
+            }
         }
-    }
 
-    return jsonify(response), 200
+        return jsonify(response_fallback), 200
+
+    return jsonify({"erro": "Não foi possível calcular o frete para este local."}), 400
 
 
 @app.route('/compra/cancelar/<int:id_compra>', methods=['POST'])

@@ -342,3 +342,11 @@ class FreteEstado(db.Model):
             "pac": {"base": self.pac_valor_base, "kg": self.pac_valor_kg, "prazo": self.pac_prazo_dias},
             "sedex": {"base": self.sedex_valor_base, "kg": self.sedex_valor_kg, "prazo": self.sedex_prazo_dias}
         }
+
+
+class ConfiguracaoFrete(db.Model):
+    __tablename__ = 'configuracao_frete'
+    id = db.Column(db.Integer, primary_key=True)
+    access_token = db.Column(db.Text, nullable=False)
+    refresh_token = db.Column(db.Text, nullable=False)
+    expira_em = db.Column(db.DateTime, nullable=False) # Data de validade
