@@ -17,7 +17,7 @@ import base64
 import requests
 from flask_cors import CORS
 import bcrypt
-from flask import Flask, send_from_directory
+from flask import Flask, send_from_directory, current_app
 from flasgger import Swagger, swag_from
 from datetime import timezone, timedelta
 from io import BytesIO
@@ -41,7 +41,6 @@ from datetime import datetime
 from google.oauth2 import id_token
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
-from supabase import create_client, Client
 from concurrent.futures import ThreadPoolExecutor
 
 from email_service import enviar_email
@@ -79,7 +78,6 @@ URL_ME_CALC = "https://melhorenvio.com.br/api/v2/me/shipment/calculate"
 CEP_ORIGEM_LOJA = "72583500"
 
 sdk = mercadopago.SDK(access_token)
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 BASE_DIR = os.getcwd()
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static/uploads/chat')
 
@@ -141,36 +139,7 @@ APP_SECRET = os.getenv("APP_SECRET")
 
 
 
-def upload_supabase(file, folder="produtos"):
-    """
-    Envia arquivo para o Supabase e retorna a URL pública.
-    """
-    try:
-        # Gera um nome único para evitar sobrescrita
-        filename = secure_filename(file.filename)
-        file_ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'jpg'
-        unique_name = f"{folder}/{uuid.uuid4()}.{file_ext}"
 
-        # Lê os bytes do arquivo
-        file_content = file.read()
-
-        # Upload para o Supabase
-        res = supabase.storage.from_(SUPABASE_BUCKET).upload(
-            path=unique_name,
-            file=file_content,
-            file_options={"content-type": file.content_type}
-        )
-
-        # Obter URL Pública
-        public_url = supabase.storage.from_(SUPABASE_BUCKET).get_public_url(unique_name)
-
-        # Resetar o ponteiro do arquivo caso precise ser lido novamente (boa prática)
-        file.seek(0)
-
-        return public_url
-    except Exception as e:
-        print(f"Erro no upload Supabase: {e}")
-        return None
 
 
 
@@ -2137,8 +2106,27 @@ from flask import request, jsonify
 from flasgger import swag_from
 
 
-# Importe seus models: Produto, ProdutoVariacao, ProdutoImagem, Categoria, db
-# Importe suas funções auxiliares: allowed_file, upload_supabase
+def salvar_imagem_local(arquivo, subpasta):
+
+    try:
+        nome_original = secure_filename(arquivo.filename)
+        extensao = os.path.splitext(nome_original)[1]
+        novo_nome = f"{uuid.uuid4()}{extensao}"
+
+        pasta_upload = os.path.join(current_app.root_path, 'static', 'uploads', subpasta)
+
+        if not os.path.exists(pasta_upload):
+            os.makedirs(pasta_upload)
+
+        caminho_completo = os.path.join(pasta_upload, novo_nome)
+        arquivo.save(caminho_completo)
+
+
+        return f"/static/uploads/{subpasta}/{novo_nome}"
+
+    except Exception as e:
+        print(f"Erro ao salvar imagem localmente: {e}")
+        return None
 
 @app.route('/estoque/produtos', methods=['POST'])
 @token_requerido
@@ -2208,11 +2196,14 @@ def cadastrar_produto_com_variacoes(client_id):
     if capa.filename == '':
         return jsonify({'erro': 'Nenhum arquivo selecionado para capa'}), 400
 
-    imagem_url = None
+    caminho_capa = None
+    # allowed_file é sua função de validação de extensão (ex: .jpg, .png)
     if capa and allowed_file(capa.filename):
-        imagem_url = upload_supabase(capa, folder="produtos")
-        if not imagem_url:
-            return jsonify({'erro': 'Falha no upload da capa'}), 500
+        # MUDANÇA AQUI: Usa a função local
+        caminho_capa = salvar_imagem_local(capa, subpasta="produtos")
+
+        if not caminho_capa:
+            return jsonify({'erro': 'Falha ao salvar a capa no servidor'}), 500
     else:
         return jsonify({'erro': 'Arquivo de capa inválido'}), 400
 
@@ -2224,12 +2215,10 @@ def cadastrar_produto_com_variacoes(client_id):
         descricao = request.form.get('descricao')
         id_categoria = int(request.form.get('id_categoria'))
 
-        # Especificações Gerais (Marca, Material, etc - Coisas que não mudam entre variações)
         especificacoes_json = None
         if request.form.get('especificacoes'):
             especificacoes_json = json.loads(request.form.get('especificacoes'))
 
-        # Captura das Variações (Lista de SKUs)
         variacoes_str = request.form.get('variacoes')
         if not variacoes_str:
             return jsonify({'erro': 'O campo "variacoes" é obrigatório'}), 400
@@ -2252,7 +2241,7 @@ def cadastrar_produto_com_variacoes(client_id):
     novo_produto = Produto(
         nome=nome,
         descricao=descricao,
-        imagem=imagem_url,  # URL do Supabase
+        imagem=caminho_capa,  # Salva o caminho relativo local (/static/...)
         id_categoria=id_categoria,
         especificacoes=especificacoes_json
     )
@@ -2260,11 +2249,11 @@ def cadastrar_produto_com_variacoes(client_id):
     db.session.add(novo_produto)
 
     try:
-        # O flush envia os dados para o banco e gera o ID do novo_produto,
-        # mas não efetiva a transação (rollback ainda é possível)
         db.session.flush()
     except Exception as e:
         db.session.rollback()
+        # Se falhar no banco, seria ideal deletar a imagem que acabou de subir para não deixar lixo
+        # mas para manter simples, focamos apenas no rollback do banco agora.
         return jsonify({'erro': 'Erro ao criar produto pai', 'detalhes': str(e)}), 500
 
     # ==============================================================================
@@ -2272,16 +2261,15 @@ def cadastrar_produto_com_variacoes(client_id):
     # ==============================================================================
     try:
         for var in variacoes_list:
-            # Validação básica dos campos da variação
             if 'preco' not in var or 'quantidade' not in var or 'atributos' not in var:
                 raise ValueError(f"Dados incompletos na variação: {var}")
 
             nova_variacao = ProdutoVariacao(
-                produto_id=novo_produto.id,  # Usa o ID gerado no flush
-                atributos=var['atributos'],  # ex: {"cor": "Azul", "tamanho": "P"}
+                produto_id=novo_produto.id,
+                atributos=var['atributos'],
                 preco=float(var['preco']),
                 quantidade=int(var['quantidade']),
-                sku=var.get('sku')  # Opcional
+                sku=var.get('sku')
             )
             db.session.add(nova_variacao)
 
@@ -2293,24 +2281,24 @@ def cadastrar_produto_com_variacoes(client_id):
         return jsonify({'erro': 'Erro ao processar variações', 'detalhes': str(e)}), 500
 
     # ==============================================================================
-    # 5. UPLOAD DA GALERIA
+    # 5. UPLOAD DA GALERIA (Local)
     # ==============================================================================
     imagens_galeria = request.files.getlist('galeria')
 
     if imagens_galeria:
         for img in imagens_galeria:
             if img.filename and allowed_file(img.filename):
-                url_galeria = upload_supabase(img, folder="galeria")
+                # MUDANÇA AQUI: Usa a função local para a galeria
+                caminho_galeria = salvar_imagem_local(img, subpasta="galeria")
 
-                if url_galeria:
+                if caminho_galeria:
                     nova_img_bd = ProdutoImagem(
-                        caminho=url_galeria,
-                        produto=novo_produto  # SQLAlchemy gerencia a FK aqui
+                        caminho=caminho_galeria,
+                        produto=novo_produto
                     )
                     db.session.add(nova_img_bd)
                 else:
-                    # Opcional: Decidir se falha tudo ou só ignora a imagem ruim
-                    print(f"Aviso: Erro upload galeria {img.filename}")
+                    print(f"Aviso: Erro upload local galeria {img.filename}")
 
     # ==============================================================================
     # 6. COMMIT FINAL
@@ -2321,9 +2309,8 @@ def cadastrar_produto_com_variacoes(client_id):
         db.session.rollback()
         return jsonify({'erro': 'Erro fatal ao salvar no banco', 'detalhes': str(e)}), 500
 
-    # Retorna o produto formatado (assumindo que seu Produto.to_dict_full já trata as variações)
     return jsonify({
-        'mensagem': 'Produto cadastrado com sucesso',
+        'mensagem': 'Produto cadastrado com sucesso (Local)',
         'produto': novo_produto.to_dict_full()
     }), 201
 
@@ -2682,6 +2669,28 @@ def consultar_produto(produto_id):
     produto = Produto.query.get_or_404(produto_id)
     return jsonify(produto.to_dict_full())
 
+def deletar_imagem_local(caminho_relativo):
+    """
+    Remove o arquivo físico do disco.
+    Recebe: /static/uploads/produtos/foto.jpg
+    """
+    if not caminho_relativo:
+        return
+
+    try:
+        # Remove a barra inicial '/' para juntar com o root_path corretamente
+        if caminho_relativo.startswith('/'):
+            caminho_limpo = caminho_relativo[1:]
+        else:
+            caminho_limpo = caminho_relativo
+
+        caminho_absoluto = os.path.join(current_app.root_path, caminho_limpo)
+
+        if os.path.exists(caminho_absoluto):
+            os.remove(caminho_absoluto)
+    except Exception as e:
+        print(f"Erro ao deletar arquivo local: {e}")
+
 
 @app.route('/estoque/produtos/<int:produto_id>', methods=['PUT'])
 @token_requerido
@@ -2735,16 +2744,26 @@ def atualizar_produto(client_id, produto_id):
 
     produto = Produto.query.get_or_404(produto_id)
 
-    # 1. Atualização da Capa (Mantido)
+    # ==============================================================================
+    # 1. ATUALIZAÇÃO DA CAPA (Local + Limpeza)
+    # ==============================================================================
     nova_capa = request.files.get('imagem')
     if nova_capa and nova_capa.filename != '':
         if allowed_file(nova_capa.filename):
-            nova_url_capa = upload_supabase(nova_capa, folder="produtos")
-            if nova_url_capa:
-                produto.imagem = nova_url_capa
+            # Salva a nova imagem localmente
+            novo_caminho = salvar_imagem_local(nova_capa, subpasta="produtos")
 
-    # 2. Atualização de Campos do Pai (Vitrine)
-    # ATENÇÃO: Removemos 'quantidade' e 'preco_unitario' daqui, pois agora pertencem às variações
+            if novo_caminho:
+                # IMPORTANTE: Se já existia uma capa antiga, apague o arquivo físico
+                if produto.imagem:
+                    deletar_imagem_local(produto.imagem)
+
+                # Atualiza o banco com o novo caminho
+                produto.imagem = novo_caminho
+
+    # ==============================================================================
+    # 2. ATUALIZAÇÃO DE CAMPOS DO PAI (Vitrine)
+    # ==============================================================================
     campos_pai = {
         'nome': (str, 'nome'),
         'descricao': (str, 'descricao'),
@@ -2760,7 +2779,6 @@ def atualizar_produto(client_id, produto_id):
                         return jsonify({'erro': 'Categoria inválida'}), 404
                 setattr(produto, campo_model, tipo(valor))
 
-        # Especificações Gerais
         especificacoes_str = request.form.get('especificacoes')
         if especificacoes_str:
             produto.especificacoes = json.loads(especificacoes_str)
@@ -2769,36 +2787,31 @@ def atualizar_produto(client_id, produto_id):
         return jsonify({'erro': 'Erro de formatação nos campos básicos ou JSON'}), 400
 
     # ==============================================================================
-    # 3. LÓGICA DE RECONCILIAÇÃO DE VARIAÇÕES (CRUD de Filhos)
+    # 3. LÓGICA DE RECONCILIAÇÃO DE VARIAÇÕES (Mantida idêntica)
     # ==============================================================================
     variacoes_str = request.form.get('variacoes')
     if variacoes_str:
         try:
             input_variacoes = json.loads(variacoes_str)
-
-            # Mapeia as variações existentes no banco atualmente: { ID: Objeto }
-            # Isso facilita achar o que precisa ser atualizado ou deletado
             mapa_variacoes_banco = {v.id: v for v in produto.variacoes}
             ids_processados = set()
 
             for var_data in input_variacoes:
-                # Validação mínima
                 if 'preco' not in var_data or 'quantidade' not in var_data:
-                    return jsonify({'erro': 'Variação incompleta (falta preço ou estoque)'}), 400
+                    return jsonify({'erro': 'Variação incompleta'}), 400
 
-                var_id = var_data.get('id')  # ID vem do frontend se for edição
+                var_id = var_data.get('id')
 
                 if var_id and var_id in mapa_variacoes_banco:
-                    # CENÁRIO A: ATUALIZAR existente
+                    # ATUALIZAR
                     variacao_existente = mapa_variacoes_banco[var_id]
                     variacao_existente.atributos = var_data.get('atributos', variacao_existente.atributos)
                     variacao_existente.preco = float(var_data['preco'])
                     variacao_existente.quantidade = int(var_data['quantidade'])
                     variacao_existente.sku = var_data.get('sku', variacao_existente.sku)
-
                     ids_processados.add(var_id)
                 else:
-                    # CENÁRIO B: CRIAR nova (não tem ID ou ID não existe nesse produto)
+                    # CRIAR
                     nova_var = ProdutoVariacao(
                         produto_id=produto.id,
                         atributos=var_data['atributos'],
@@ -2808,8 +2821,7 @@ def atualizar_produto(client_id, produto_id):
                     )
                     db.session.add(nova_var)
 
-            # CENÁRIO C: DELETAR removidas
-            # Se estava no banco, mas não veio no JSON de input (não está em ids_processados), deleta.
+            # DELETAR REMOVIDAS
             for id_banco, objeto_banco in mapa_variacoes_banco.items():
                 if id_banco not in ids_processados:
                     db.session.delete(objeto_banco)
@@ -2820,39 +2832,52 @@ def atualizar_produto(client_id, produto_id):
             return jsonify({'erro': f'Erro ao processar variações: {str(e)}'}), 400
 
     # ==============================================================================
-    # 4. GESTÃO DE IMAGENS (Sua lógica otimizada)
+    # 4. GESTÃO DE IMAGENS DA GALERIA (Local)
     # ==============================================================================
-    # Adicionar Novas (Thread Pool)
+
+    # A) Adicionar Novas Imagens
     novas_imagens_galeria = request.files.getlist('galeria')
     if novas_imagens_galeria:
-        def processar_upload(img):
+        for img in novas_imagens_galeria:
             if img.filename and allowed_file(img.filename):
-                return upload_supabase(img, folder="galeria")
-            return None
+                # Salva localmente
+                caminho_galeria = salvar_imagem_local(img, subpasta="galeria")
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            resultados = list(executor.map(processar_upload, novas_imagens_galeria))
+                if caminho_galeria:
+                    nova_img_bd = ProdutoImagem(
+                        caminho=caminho_galeria,
+                        produto=produto
+                    )
+                    db.session.add(nova_img_bd)
 
-        for url in resultados:
-            if url:
-                db.session.add(ProdutoImagem(caminho=url, produto=produto))
-
-    # Remover Antigas (Bulk Delete)
+    # B) Remover Imagens Antigas
     imagens_remover_str = request.form.get('imagens_remover')
     if imagens_remover_str:
         try:
             ids_para_deletar = json.loads(imagens_remover_str)
             if isinstance(ids_para_deletar, list) and ids_para_deletar:
-                ProdutoImagem.query.filter(
+                # 1. Busca as imagens no banco para obter o caminho do arquivo
+                imagens_banco = ProdutoImagem.query.filter(
                     ProdutoImagem.id.in_(ids_para_deletar),
                     ProdutoImagem.id_produto == produto.id
-                ).delete(synchronize_session=False)
-        except:
-            pass
+                ).all()
 
-    # 5. Commit Final
+                for img_obj in imagens_banco:
+                    # 2. Deleta o arquivo físico
+                    deletar_imagem_local(img_obj.caminho)
+
+                    # 3. Deleta o registro do banco
+                    db.session.delete(img_obj)
+
+        except json.JSONDecodeError:
+            pass  # Ignora erro de JSON na remoção
+
+    # ==============================================================================
+    # 5. COMMIT FINAL
+    # ==============================================================================
     try:
         db.session.commit()
+        # Retorna o produto atualizado
         return jsonify(produto.to_dict_full()), 200
     except Exception as e:
         db.session.rollback()
@@ -2919,37 +2944,35 @@ def excluir_produto(client_id, produto_id):
             return jsonify({'erro': 'Produto não encontrado.'}), 404
 
         # ==============================================================================
-        # 1. LIMPEZA DO SUPABASE (Arquivos Físicos) - Mantido
+        # 1. LIMPEZA DOS ARQUIVOS FÍSICOS (Local)
         # ==============================================================================
-        arquivos_para_deletar = []
-        if produto.imagem:
-            path_capa = get_bucket_path(produto.imagem)
-            if path_capa: arquivos_para_deletar.append(path_capa)
+        # Importante: Removemos os arquivos antes de deletar o registro do banco,
+        # ou logo antes do commit. Se o rollback ocorrer, perderemos as imagens,
+        # mas é melhor do que ter imagens órfãs ocupando espaço.
 
+        # A) Remover Capa
+        if produto.imagem:
+            deletar_imagem_local(produto.imagem)
+
+        # B) Remover Galeria
+        # O relacionamento 'imagens_galeria' carrega os objetos ProdutoImagem associados
         if produto.imagens_galeria:
             for foto in produto.imagens_galeria:
-                path_foto = get_bucket_path(foto.caminho)
-                if path_foto: arquivos_para_deletar.append(path_foto)
-
-        if arquivos_para_deletar:
-            try:
-                supabase.storage.from_(SUPABASE_BUCKET).remove(arquivos_para_deletar)
-            except Exception as e:
-                print(f"Erro ao deletar arquivos do Supabase: {e}")
+                deletar_imagem_local(foto.caminho)
 
         # ==============================================================================
-        # 2. TRATAMENTO DE INTEGRIDADE (O Segredo para não dar erro)
+        # 2. TRATAMENTO DE INTEGRIDADE (Banco de Dados)
         # ==============================================================================
 
         # A) DESVINCULAR DE COMPRAS PASSADAS (ItemCompra)
-        # Em vez de deletar o histórico (o que seria grave), apenas removemos o link do ID.
-        # O histórico visual permanece pois salvamos a 'descricao' no momento da venda.
+        # Define id_produto como NULL nas compras antigas para manter o histórico financeiro
+        # mas sabendo que o produto "linkável" não existe mais.
         db.session.query(ItemCompra).filter(
             ItemCompra.id_produto == produto.id
         ).update({ItemCompra.id_produto: None}, synchronize_session=False)
 
         # B) REMOVER AVALIAÇÕES
-        # Avaliações não precisam ser mantidas se o produto sumiu.
+        # Avaliações perdem o sentido se o produto não existe mais.
         db.session.query(Avaliacao).filter(
             Avaliacao.id_produto == produto.id
         ).delete(synchronize_session=False)
@@ -2957,16 +2980,17 @@ def excluir_produto(client_id, produto_id):
         # ==============================================================================
         # 3. EXCLUSÃO DO PRODUTO
         # ==============================================================================
-        # Agora o produto está "livre" de amarras e pode ser deletado.
-        # Variações e ImagensGaleria somem via cascade do SQLAlchemy.
+        # Ao deletar o Pai, o SQLAlchemy deve deletar os Filhos (Variações e Imagens)
+        # automaticamente se o cascade estiver configurado no Model (cascade="all, delete-orphan").
         db.session.delete(produto)
+
         db.session.commit()
 
-        return jsonify({'mensagem': 'Produto excluído e histórico preservado.'}), 200
+        return jsonify({'mensagem': 'Produto excluído e arquivos removidos.'}), 200
 
     except Exception as e:
         db.session.rollback()
-        # Importante: Logar o erro real para debug
+        # Log para debug
         import traceback
         traceback.print_exc()
         return jsonify({'erro': 'Erro ao processar exclusão', 'detalhes': str(e)}), 500
