@@ -4,6 +4,7 @@ import os
 import threading
 import uuid
 
+import jwt
 import pyotp
 import qrcode
 from reportlab.lib import colors
@@ -308,7 +309,6 @@ def login():
     senha = dados.get('senha')
     token_turnstile = dados.get('cf_turnstile_response')
 
-
     if not email or not senha:
         return jsonify({'erro': 'Email e senha são obrigatórios'}), 400
 
@@ -326,6 +326,8 @@ def login():
     if not cliente:
         return jsonify({'erro': 'Email ou senha inválidos'}), 401
 
+    # --- MUDANÇA DE SEGURANÇA: Checa a senha ANTES de verificar o status ---
+    # Isso evita que enviemos emails se alguém errar a senha
     senha_hash = cliente.senha
     if isinstance(senha_hash, str):
         senha_hash = senha_hash.encode('utf-8')
@@ -333,6 +335,34 @@ def login():
     if not bcrypt.checkpw(senha.encode('utf-8'), senha_hash):
         return jsonify({'erro': 'Email ou senha inválidos'}), 401
 
+    # --- VERIFICAÇÃO DE EMAIL (LÓGICA NOVA) ---
+    if not cliente.twofa_ativo:
+        try:
+            # 1. Gera novo código
+            import random
+            novo_codigo = str(random.randint(100000, 999999))
+
+            # 2. Salva no Cache (15 min)
+            cache_set(f"confirmacao_email:{email}", novo_codigo, 900)
+
+            # 3. Envia o Email (Dispara e esquece ou aguarda, aqui coloquei timeout curto)
+            requests.post(f"https://api.treco.store/api/notificacoes/email", json={
+                "tipo": "confirmacao",
+                "email": email,
+                "nome": cliente.nome,
+                "codigo": novo_codigo
+            }, timeout=3)
+
+            return jsonify({
+                'erro': 'Email não verificado. Um novo código de verificação foi enviado para seu e-mail.'
+            }), 403
+
+        except Exception as e:
+            print(f"Erro ao reenviar código no login: {e}")
+            # Retorna o erro padrão se falhar o envio, mas bloqueia o login
+            return jsonify({'erro': 'Email não verificado e falha ao enviar código.'}), 403
+
+    # --- LOGIN SUCESSO ---
     token = gerar_token(cliente.id)
 
     return jsonify({
@@ -559,86 +589,68 @@ def admin_deletar_cliente(cliente_id_logado, id_cliente):
             'erro': 'Erro ao processar exclusão em cascata.',
             'log': str(e)
         }), 500
-# --- Rota de Cadastro ---
+
+
 @app.route('/clientes', methods=['POST'])
 @swag_from({
     'tags': ['Clientes'],
-    'summary': 'Cria um novo cliente com 2FA obrigatório e salva o endereço na tabela dedicada.',
-    'parameters': [],
+    'summary': 'Cadastra cliente e envia código de verificação por email.',
     'requestBody': {
         'required': True,
         'content': {
             'application/json': {
                 'example': {
-                    "cep": "72504518",
-                    "cidade": "Santa Maria",
-                    "codigo_2fa": "123456",
-                    "complemento": "Quadra 403 Bloco 21",
-                    "cpfCnpj": "05124479183",
-                    "email": "exemplo@email.com",
-                    "estado": "Distrito Federal",
                     "nome": "Bruno",
-                    "numero": "103",
-                    "rua": "Avenida Monumental",
-                    "senha": "SenhaSegura123!",
-                    "sobrenome": "Morais",
-                    "telefone": "(61)99306-2298"
+                    "sobrenome": "Guida",
+                    "email": "brunomorais444@gmail.com",
+                    "senha": "SenhaForte123",
+                    "telefone": "61999999999",
+                    "cpfCnpj": "12345678900",
+                    "cep": "72000000",
+                    "rua": "Rua das Flores",
+                    "numero": "10",
+                    "complemento": "Apt 101",
+                    "cidade": "Brasília",
+                    "estado": "DF"
                 }
             }
         }
     },
     'responses': {
-        201: {'description': 'Cliente criado com sucesso.'},
-        400: {'description': 'Erro de validação.'},
-        401: {'description': 'Código de 2FA inválido.'}
+        201: {'description': 'Cliente cadastrado. Código enviado.'},
+        400: {'description': 'Erro de validação.'}
     }
 })
 def cadastrar_cliente():
     dados = request.get_json()
     senha = dados.get('senha')
     email = dados.get('email')
-    codigo_2fa = dados.get('codigo_2fa')
 
-    # Validações iniciais
-    if not email or not codigo_2fa:
-        return jsonify({'erro': 'Email e código 2FA são obrigatórios.'}), 400
+    if not email or not senha:
+        return jsonify({'erro': 'Email e senha são obrigatórios.'}), 400
 
-    # Recupera validação 2FA do cache
-    secret = cache_get(f'2fa_secret:{email}')
-    if not secret:
-        return jsonify({'erro': 'Código expirado ou não gerado. Gere o 2FA novamente.'}), 400
-
-    # Valida o código TOTP
-    totp = pyotp.TOTP(secret)
-    if not totp.verify(codigo_2fa):
-        return jsonify({'erro': 'Código de 2FA inválido.'}), 401
+    if Cliente.query.filter_by(email=email).first():
+        return jsonify({'erro': 'Email já cadastrado.'}), 400
 
     try:
-        # Criptografia da senha
         senha_criptografada = bcrypt.hashpw(senha.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
 
-        # 1. Cria o Cliente (Apenas dados pessoais e de autenticação)
-        # Nota: Removemos os campos de endereço daqui
         novo_cliente = Cliente(
             nome=dados['nome'],
             sobrenome=dados['sobrenome'],
             email=email,
             senha=senha_criptografada,
-            telefone=dados['telefone'],
-            cpfCnpj=dados['cpfCnpj'],
-            twofa_secret=secret,
+            telefone=dados.get('telefone'),
+            cpfCnpj=dados.get('cpfCnpj'),
             twofa_ativo=False
         )
 
         db.session.add(novo_cliente)
-
-        # IMPORTANTE: flush() envia para o banco e gera o ID do cliente sem commitar a transação
         db.session.flush()
 
-        # 2. Cria o Endereço vinculado ao ID gerado acima
         novo_endereco = Endereco(
             cliente_id=novo_cliente.id,
-            apelido='Principal',  # Define um apelido padrão
+            apelido='Principal',
             rua=dados['rua'],
             cep=dados['cep'],
             numero=dados['numero'],
@@ -650,112 +662,57 @@ def cadastrar_cliente():
 
         db.session.add(novo_endereco)
 
-        # Confirma ambas as inserções (Cliente e Endereço) atomicamente
+        codigo_verificacao = str(random.randint(100000, 999999))
+
+        try:
+            cache_set(f"confirmacao_email:{email}", codigo_verificacao, 900)
+        except Exception as e:
+            print(f"Erro ao salvar cache: {e}")
+
+        try:
+            requests.post(f"https://api.treco.store/api/notificacoes/email", json={
+                "tipo": "confirmacao",
+                "email": email,
+                "nome": dados['nome'],
+                "codigo": codigo_verificacao
+            }, timeout=5)
+
+        except Exception as e:
+            print(f"ALERTA: Falha ao enviar email de confirmação: {e}")
+
         db.session.commit()
 
-        # Limpa o segredo temporário do cache após sucesso
-        cache_delete(f'2fa_secret:{email}')
-
-        return jsonify({'mensagem': 'Cliente criado com sucesso.', 'id_cliente': novo_cliente.id}), 201
+        return jsonify({
+            'mensagem': 'Cadastro realizado! Digite o código enviado ao seu email.',
+            'id_cliente': novo_cliente.id,
+            'email': email
+        }), 201
 
     except Exception as e:
-        db.session.rollback()  # Desfaz alterações em caso de erro (ex: endereço inválido)
-        return jsonify({'erro': 'Erro ao cadastrar cliente', 'detalhes': str(e)}), 500
-
-@app.route('/clientes/gerar-2fa', methods=['GET'])
-def gerar_2fa():
-    email = request.args.get('email')
-    if not email:
-        return jsonify({'erro': 'Email é obrigatório para gerar 2FA'}), 400
-
-    # Verifica se já existe cliente com esse email
-    if Cliente.query.filter_by(email=email).first():
-        return jsonify({'erro': 'Cliente já cadastrado'}), 400
-
-    secret = pyotp.random_base32()
-    otp_uri = pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Treco.Store")
-
-    qr = qrcode.make(otp_uri)
-    buffered = BytesIO()
-    qr.save(buffered, format="PNG")
-    qr_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
-
-    cache_set(f"2fa_secret:{email}", secret, ttl=120)  # salva em cache por 2 minutos
-
-    return jsonify({
-        'twofa_secret': secret,
-        'otp_uri': otp_uri,
-        'qrcode_base64': qr_base64
-    })
+        db.session.rollback()
+        return jsonify({'erro': 'Erro interno ao cadastrar', 'detalhes': str(e)}), 500
 
 
+@app.route('/auth/confirmar-codigo', methods=['POST'])
+def confirmar_codigo():
+    data = request.json
+    email = data.get('email')
+    codigo_usuario = data.get('codigo')
 
-@app.route('/clientes/<int:id>/2fa/confirmar', methods=['POST'])
-@swag_from({
-    'tags': ['Autenticação 2FA'],
-    'summary': 'Confirmar ativação do 2FA',
-    'description': 'Confirma o código digitado pelo usuário no app autenticador e ativa o 2FA para a conta.',
-    'parameters': [
-        {
-            'name': 'id',
-            'in': 'path',
-            'type': 'integer',
-            'required': True,
-            'description': 'ID do cliente'
-        },
-        {
-            'name': 'body',
-            'in': 'body',
-            'required': True,
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'codigo': {
-                        'type': 'string',
-                        'description': 'Código TOTP gerado pelo app autenticador (6 dígitos)'
-                    }
-                },
-                'required': ['codigo'],
-                'example': {
-                    'codigo': '123456'
-                }
-            }
-        }
-    ],
-    'responses': {
-        200: {
-            'description': '2FA ativado com sucesso',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'mensagem': {'type': 'string'}
-                }
-            }
-        },
-        400: {'description': 'Código não fornecido'},
-        401: {'description': 'Código inválido'},
-        404: {'description': 'Cliente não encontrado'}
-    }
-})
-def confirmar_2fa(id):
-    dados = request.get_json()
-    codigo = dados.get('codigo')
+    codigo_real = cache_get(f"confirmacao_email:{email}")
 
-    if not codigo:
-        return jsonify({'erro': 'Código 2FA é obrigatório'}), 400
+    if not codigo_real:
+        return jsonify({"erro": "Código expirado ou inválido. Peça um novo."}), 400
 
-    cliente = Cliente.query.get(id)
-    if not cliente:
-        return jsonify({'erro': 'Cliente não encontrado'}), 404
+    if codigo_usuario == codigo_real:
+        cliente = Cliente.query.filter_by(email=email).first()
+        if cliente:
+            cliente.twofa_ativo = True
+            db.session.commit()
+            cache_delete(f"confirmacao_email:{email}")  # Limpa o código usado
+            return jsonify({"mensagem": "Conta ativada com sucesso!"}), 200
 
-    totp = pyotp.TOTP(cliente.twofa_secret)
-    if not totp.verify(codigo):
-        return jsonify({'erro': 'Código inválido'}), 401
-
-    cliente.twofa_ativo = True
-    db.session.commit()
-
-    return jsonify({'mensagem': '2FA ativado com sucesso'}), 200
+    return jsonify({"erro": "Código incorreto."}), 400
 
 @app.route('/clientes/<int:id>', methods=['GET'])
 @token_requerido
@@ -4058,7 +4015,6 @@ def cancelar_compra(cliente_id, id_compra):
         msg_estorno = "Cancelamento registrado (Pagamento pendente ou manual)."
         status_estorno = "complete"
 
-        # Se houver recibo com Stripe ID (Exemplo)
         if recibo and recibo.stripe_charge_id:
             try:
                 sdk.refund().create(recibo.stripe_charge_id)
@@ -5104,9 +5060,49 @@ def login_google():
         return jsonify({'erro': 'Token do Google inválido'}), 400
 
 
+def is_valid_signature(x_signature, x_request_id, data_json):
+    """
+    Valida se a notificação veio realmente do Mercado Pago usando HMAC SHA256.
+    """
+    if not x_signature or not MP_WEBHOOK_SECRET:
+        print("Aviso: Validação de assinatura ignorada (falta secret ou header).")
+        return True
+
+    try:
+        resource_id = data_json.get('data', {}).get('id')
+        if not resource_id:
+            resource_id = data_json.get('id')
+
+        parts = {k: v for k, v in [p.split('=') for p in x_signature.split(',')]}
+        ts = parts.get('ts')
+        hash_recebido = parts.get('v1')
+
+        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts};"
+
+        hmac_obj = hmac.new(
+            MP_WEBHOOK_SECRET.encode('utf-8'),
+            manifest.encode('utf-8'),
+            hashlib.sha256
+        )
+        hash_esperado = hmac_obj.hexdigest()
+
+        return hmac.compare_digest(hash_esperado, hash_recebido)
+
+    except Exception as e:
+        print(f"Erro na validação de assinatura: {e}")
+        return False
+
 @app.route('/webhook/mercadopago', methods=['POST'])
 def mercadopago_webhook():
     data = request.get_json()
+
+    x_signature = request.headers.get('x-signature')
+    x_request_id = request.headers.get('x-request-id')
+
+
+    if not is_valid_signature(x_signature, x_request_id, data):
+        print(f"⛔ Security Warning: Assinatura inválida ou ausente. IP: {request.remote_addr}")
+        return jsonify({'status': 'forbidden', 'message': 'Invalid signature'}), 403
 
     # Identifica o tipo de notificação
     topic = data.get('type') or data.get('topic')
@@ -5223,16 +5219,21 @@ def mercadopago_webhook():
                     print(f"⚠️ Falha ao chamar serviço de email: {e_mail}")
 
             # ---------------------------------------------------------
-            # CENÁRIO 2: PAGAMENTO REJEITADO/CANCELADO
+            # CENÁRIO 2: PAGAMENTO REJEITADO
             # ---------------------------------------------------------
-            elif status_mp in ['rejected', 'cancelled']:
+            elif status_mp in ['rejected']:
                 if compra.situacao_pagamento != 'negado':
                     compra.situacao_pagamento = 'negado'
                     db.session.add(compra)
                     db.session.commit()
                     print(f"❌ Pagamento recusado. Compra #{compra.id} marcada como Negada.")
 
-                    # Opcional: Enviar e-mail de falha aqui se desejar
+            elif status_mp in ['refund']:
+                if compra.situacao_pagamento != 'cancelado':
+                    compra.situacao_pagamento = 'cancelado'
+                    db.session.add(compra)
+                    db.session.commit()
+                    print(f"❌ Pagamento estornado. Compra #{compra.id} marcada como Cancelada.")
 
             # ---------------------------------------------------------
             # CENÁRIO 3: PENDENTE (Pix gerado, boleto impresso, etc)
@@ -5251,37 +5252,7 @@ def mercadopago_webhook():
     return jsonify({'status': 'ok'}), 200
 
 
-def is_valid_signature(x_signature, x_request_id, data_json):
-    """
-    Valida se a notificação veio realmente do Mercado Pago usando HMAC SHA256.
-    """
-    if not x_signature or not MP_WEBHOOK_SECRET:
-        print("Aviso: Validação de assinatura ignorada (falta secret ou header).")
-        return True
 
-    try:
-        resource_id = data_json.get('data', {}).get('id')
-        if not resource_id:
-            resource_id = data_json.get('id')
-
-        parts = {k: v for k, v in [p.split('=') for p in x_signature.split(',')]}
-        ts = parts.get('ts')
-        hash_recebido = parts.get('v1')
-
-        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts};"
-
-        hmac_obj = hmac.new(
-            MP_WEBHOOK_SECRET.encode('utf-8'),
-            manifest.encode('utf-8'),
-            hashlib.sha256
-        )
-        hash_esperado = hmac_obj.hexdigest()
-
-        return hmac.compare_digest(hash_esperado, hash_recebido)
-
-    except Exception as e:
-        print(f"Erro na validação de assinatura: {e}")
-        return False
 
 
 @app.route('/avaliacoes', methods=['POST'])
@@ -5734,81 +5705,6 @@ def checkout_simulacao(cliente_id_token):
 
 
 @app.route("/api/notificacoes/email", methods=["POST"])
-# @swag_from({
-#     'tags': ['Notificações'],
-#     'summary': 'Disparar Emails Transacionais',
-#     'description': 'Envia emails baseados em templates. Os campos necessários no corpo variam conforme o "tipo" escolhido.',
-#     'parameters': [
-#         {
-#             'name': 'body',
-#             'in': 'body',
-#             'required': True,
-#             'schema': {
-#                 'type': 'object',
-#                 'required': ['email', 'tipo'],
-#                 'properties': {
-#                     'email': {
-#                         'type': 'string',
-#                         'example': 'cliente@teste.com',
-#                         'description': 'Email do destinatário'
-#                     },
-#                     'tipo': {
-#                         'type': 'string',
-#                         'enum': ['reset_senha', 'compra', 'promocao'],
-#                         'description': 'Define qual template de email será usado.',
-#                         'example': 'compra'
-#                     },
-#                     # Campos condicionais
-#                     'link': {
-#                         'type': 'string',
-#                         'description': '[Condicional] Obrigatório se tipo="reset_senha". URL para recuperação.',
-#                         'example': 'https://loja.com/reset?token=xyz'
-#                     },
-#                     'pedido_id': {
-#                         'type': 'integer',
-#                         'description': '[Condicional] Obrigatório se tipo="compra". ID do pedido gerado.',
-#                         'example': 2045
-#                     },
-#                     'valor': {
-#                         'type': 'number',
-#                         'description': '[Condicional] Obrigatório se tipo="compra". Valor total.',
-#                         'example': 159.90
-#                     },
-#                     'titulo': {
-#                         'type': 'string',
-#                         'description': '[Opcional] Usado se tipo="promocao". Assunto do email.',
-#                         'example': 'Oferta Relâmpago!'
-#                     },
-#                     'mensagem': {
-#                         'type': 'string',
-#                         'description': '[Condicional] Obrigatório se tipo="promocao". Corpo do texto.',
-#                         'example': 'Aproveite 10% OFF hoje.'
-#                     }
-#                 }
-#             }
-#         }
-#     ],
-#     'responses': {
-#         200: {
-#             'description': 'Email enviado com sucesso',
-#             'schema': {
-#                 'type': 'object',
-#                 'properties': {
-#                     'status': {'type': 'string', 'example': 'Email enviado com sucesso'}
-#                 }
-#             }
-#         },
-#         400: {
-#             'description': 'Erro de validação (Campos faltando para o tipo selecionado)',
-#             'schema': {
-#                 'type': 'object',
-#                 'properties': {
-#                     'erro': {'type': 'string', 'example': 'Dados obrigatórios ausentes'}
-#                 }
-#             }
-#         }
-#     }
-# })
 def notificar_email():
     data = request.json
 
@@ -6406,7 +6302,71 @@ def notificar_email():
             </body>
             </html>
             """
+    elif tipo == "confirmacao":
+        email_destino = data.get('email')
+        nome_usuario = data.get('nome', 'Cliente')
+        codigo_confirmacao = data.get('codigo')
 
+        if not email_destino:
+            return jsonify({"erro": "Email de destino é obrigatório"}), 400
+
+        if not codigo_confirmacao:
+            return jsonify({"erro": "Código de verificação é obrigatório"}), 400
+
+        assunto = f"Seu código: {codigo_confirmacao} - Treco.store"
+
+        html = f"""
+        <!DOCTYPE html>
+        <html>
+        <body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: 'Arial', sans-serif;">
+            <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                <tr>
+                    <td align="center" style="padding: 20px;">
+                        <table width="600" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 10px rgba(0,0,0,0.1);">
+
+                            <tr>
+                                <td align="center" style="background-color: #050510; padding: 30px;">
+                                    <h1 style="color: #ffffff; margin: 0; font-size: 24px;">Treco<span style="color: #00f3ff;">.store</span></h1>
+                                </td>
+                            </tr>
+
+                            <tr>
+                                <td style="padding: 40px 30px; text-align: center;">
+                                    <h2 style="color: #333333; margin-top: 0;">Olá, {nome_usuario}!</h2>
+                                    <p style="color: #666666; font-size: 16px; line-height: 1.5; margin-bottom: 20px;">
+                                        Para concluir seu cadastro e garantir a segurança da sua conta, utilize o código de verificação abaixo:
+                                    </p>
+
+                                    <div style="margin: 35px 0;">
+                                        <span style="display: inline-block; background-color: #f0fbff; border: 2px dashed #00f3ff; color: #050510; padding: 15px 40px; font-weight: bold; border-radius: 8px; font-size: 32px; letter-spacing: 5px; font-family: 'Courier New', monospace;">
+                                            {codigo_confirmacao}
+                                        </span>
+                                    </div>
+
+                                    <p style="color: #666666; font-size: 14px;">
+                                        Copie este código e cole no campo de verificação da loja.
+                                    </p>
+
+                                    <p style="color: #999999; font-size: 12px; margin-top: 30px;">
+                                        Se você não solicitou este código, por favor ignore este e-mail. Nenhuma ação é necessária.
+                                    </p>
+                                </td>
+                            </tr>
+
+                            <tr>
+                                <td style="background-color: #f8f9fa; padding: 20px; text-align: center; border-top: 1px solid #eeeeee;">
+                                    <p style="color: #aaaaaa; font-size: 12px; margin: 0;">
+                                        © Treco.store - Todos os direitos reservados.
+                                    </p>
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+            </table>
+        </body>
+        </html>
+        """
     elif tipo == "cancelamento":
         from models import Compra
 
