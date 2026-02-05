@@ -1361,7 +1361,7 @@ def processar_pagamento(cliente_id, id_compra):
 
         payment_data = {
             "transaction_amount": valor_total,
-            "description": f"Compra em Treco.com - Ref:{compra.ref}",
+            "description": f"Compra em Treco.store - Ref:{compra.ref}",
             "payment_method_id": "pix",
             "external_reference": compra.ref,
             "payer": payer
@@ -1753,7 +1753,7 @@ def processar_pagamento_cartao(cliente_id, id_compra):
         payment_data = {
             "transaction_amount": float(valor_total),
             "token": token,
-            "description": f"Compra em Treco.com - ID:{id_compra}",
+            "description": f"Compra em Treco.store - ID:{id_compra}",
             "installments": int(installments),
             "payment_method_id": payment_method_id,
             "payer": payer,
