@@ -216,7 +216,7 @@ class Recibo(db.Model):
     data_emissao = db.Column(db.DateTime, default=datetime.utcnow)
     valor_total = db.Column(db.Float, nullable=False)
     stripe_charge_id = db.Column(db.String(100), nullable=False)
-    status_pagamento = db.Column(db.String(50), nullable=False)
+    status_pagamento = db.Column(db.String(20), nullable=False)
     cpf_cnpj = db.Column(db.String(20), nullable=True)
     nome_cliente = db.Column(db.String(100), nullable=True)
     endereco_cliente = db.Column(db.String(200), nullable=True)
@@ -295,3 +295,58 @@ class Avaliacao(db.Model):
             "data": self.data_criacao.isoformat(),
             "id_produto": self.id_produto
         }
+
+
+class Simulacao3D(db.Model):
+    __tablename__ = 'simulacoes_3d'
+
+    id = db.Column(db.Integer, primary_key=True)
+    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
+
+    # --- NOVO CAMPO ---
+    # Guarda o número gerado (ex: 2026123456)
+    numero_proposta = db.Column(db.BigInteger, unique=True)
+    # ------------------
+
+    tempo_horas = db.Column(db.Float)
+    peso_gramas = db.Column(db.Float)
+    preco_calculado = db.Column(db.Numeric(10, 2))
+    usada_para_compra = db.Column(db.Boolean, default=False)
+    data_criacao = db.Column(db.DateTime, default=datetime.utcnow)
+
+    cliente = db.relationship('Cliente', backref='simulacoes')
+
+
+class FreteEstado(db.Model):
+    __tablename__ = 'frete_estados'
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    uf_origem = db.Column(db.String(2), nullable=False, index=True)
+    uf_destino = db.Column(db.String(2), nullable=False, index=True)
+
+    pac_valor_base = db.Column(db.Float, nullable=False, default=10.00)  # Preço fixo inicial
+    pac_valor_kg = db.Column(db.Float, nullable=False, default=1.50)  # Preço por KG excedente
+    pac_prazo_dias = db.Column(db.Integer, nullable=False, default=7)  # Prazo estimado
+
+    sedex_valor_base = db.Column(db.Float, nullable=False, default=25.00)
+    sedex_valor_kg = db.Column(db.Float, nullable=False, default=3.50)
+    sedex_prazo_dias = db.Column(db.Integer, nullable=False, default=3)
+
+    ativo = db.Column(db.Boolean, default=True)
+
+    def to_dict(self):
+        return {
+            "origem": self.uf_origem,
+            "destino": self.uf_destino,
+            "pac": {"base": self.pac_valor_base, "kg": self.pac_valor_kg, "prazo": self.pac_prazo_dias},
+            "sedex": {"base": self.sedex_valor_base, "kg": self.sedex_valor_kg, "prazo": self.sedex_prazo_dias}
+        }
+
+
+class ConfiguracaoFrete(db.Model):
+    __tablename__ = 'configuracao_frete'
+    id = db.Column(db.Integer, primary_key=True)
+    access_token = db.Column(db.Text, nullable=False)
+    refresh_token = db.Column(db.Text, nullable=False)
+    expira_em = db.Column(db.DateTime, nullable=False) # Data de validade
