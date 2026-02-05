@@ -156,7 +156,6 @@ def serve_static(filename):
 
 @app.route('/uploads/<path:filename>')
 def serve_uploads_folder(filename):
-    """Serve arquivos da pasta static/uploads (Imagens de produtos/chat)"""
     return send_from_directory(os.path.join(app.static_folder, 'uploads'), filename)
 
 @app.route('/', defaults={'path': ''})
@@ -1076,8 +1075,7 @@ def cadastrar_compra(cliente_id_token):
                 id_compra=compra.id,
                 id_produto=item_data['id_produto_pai'],
 
-                # --- CORREÇÃO IMPORTANTE AQUI ---
-                id_variacao=item_data['id_variacao'],  # <--- Faltava isso!
+                id_variacao=item_data['id_variacao'],
                 # --------------------------------
 
                 descricao=item_data['descricao'],
@@ -1439,6 +1437,149 @@ def processar_pagamento(cliente_id, id_compra):
     except Exception as e:
         db.session.rollback()
         return jsonify({'erro': f'Erro interno: {str(e)}'}), 500
+
+
+@app.route('/pagamento/checkout/<int:id_compra>', methods=['POST'])
+@token_requerido
+@swag_from({
+    'tags': ['Pagamento'],
+    'summary': 'Gera Link de Checkout (Mercado Pago)',
+    'description': 'Cria uma preferência de pagamento e retorna o link para o usuário pagar no ambiente seguro do Mercado Pago.',
+    'parameters': [
+        {
+            'name': 'Authorization',
+            'in': 'header',
+            'type': 'string',
+            'required': True,
+            'description': 'Bearer <token>'
+        },
+        {
+            'name': 'id_compra',
+            'in': 'path',
+            'type': 'integer',
+            'required': True
+        }
+    ],
+    'responses': {
+        '200': {'description': 'Link gerado'},
+        '404': {'description': 'Compra não encontrada'}
+    }
+})
+def criar_link_checkout(cliente_id, id_compra):
+    cliente = Cliente.query.get(cliente_id)
+    if not cliente:
+        return jsonify({'erro': 'Cliente não encontrado'}), 404
+
+    compra = Compra.query.get(id_compra)
+    if not compra:
+        return jsonify({'erro': 'Compra não encontrada'}), 404
+
+    if compra.id_cliente != int(cliente_id):
+        return jsonify({'erro': 'Esta compra não pertence ao cliente autenticado.'}), 403
+
+    if compra.situacao_pagamento == 'aprovado':
+        return jsonify({'erro': 'Esta compra já foi paga anteriormente.'}), 409
+
+    endereco = None
+    if compra.id_endereco:
+        endereco = Endereco.query.get(compra.id_endereco)
+
+    try:
+        items_mp = []
+        valor_final = round(compra.valor_total(), 2)
+
+        imagem_final = "https://treco.store/logo.png"
+
+        if compra.itens:
+            for item in compra.itens:
+                if item.id_produto:
+                    prod_obj = Produto.query.get(item.id_produto)
+
+                    if prod_obj and prod_obj.imagem:
+                        caminho_db = prod_obj.imagem
+
+                        if caminho_db.startswith('/static/'):
+                            caminho_limpo = caminho_db.replace('/static', '', 1)
+                        else:
+                            caminho_limpo = caminho_db
+
+                        imagem_final = f"https://api.treco.store{caminho_limpo}"
+                        break
+        # -----------------------------------
+
+        items_mp.append({
+            "id": str(compra.id),
+            "title": f"Pedido #{compra.id} - Treco.store",
+            "quantity": 1,
+            "currency_id": "BRL",
+            "unit_price": float(valor_final),
+            "picture_url": imagem_final,
+            "description": f"Compra realizada por {cliente.nome}"
+        })
+
+        area_code = cliente.telefone[:2] if cliente.telefone and len(cliente.telefone) >= 2 else "11"
+        number = cliente.telefone[2:] if cliente.telefone and len(cliente.telefone) > 2 else "999999999"
+
+        payer_info = {
+            "name": cliente.nome,
+            "surname": cliente.sobrenome,
+            "email": cliente.email,
+            "phone": {
+                "area_code": area_code,
+                "number": number
+            },
+            "identification": {
+                "type": "CPF",
+                "number": cliente.cpfCnpj
+            }
+        }
+
+        if endereco:
+            payer_info["address"] = {
+                "zip_code": endereco.cep,
+                "street_name": endereco.rua,
+                "street_number": endereco.numero
+            }
+
+        base_url = "https://treco.store"
+        back_urls = {
+            "success": f"{base_url}/sucesso?ref={compra.ref}",
+            "failure": f"{base_url}/erro?ref={compra.ref}",
+            "pending": f"{base_url}/pendente?ref={compra.ref}"
+        }
+
+        preference_data = {
+            "items": items_mp,
+            "payer": payer_info,
+            "back_urls": back_urls,
+            "auto_return": "approved",
+            "external_reference": str(compra.ref),
+            "statement_descriptor": "TRECO STORE",
+            "expires": True,
+            "expiration_date_from": None,
+            "binary_mode": False
+        }
+
+        preference_response = sdk.preference().create(preference_data)
+        preference = preference_response["response"]
+
+        if compra.situacao_pagamento == 'negado':
+            compra.situacao_pagamento = 'pendente'
+            db.session.add(compra)
+            db.session.commit()
+
+        return jsonify({
+            'mensagem': 'Link de pagamento gerado com sucesso',
+            'checkout_url': preference['init_point'],
+            'sandbox_url': preference['sandbox_init_point'],
+            'id_preferencia': preference['id']
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        import traceback
+        traceback.print_exc()
+        return jsonify({'erro': f'Erro ao gerar link: {str(e)}'}), 500
 
 
 
@@ -4047,10 +4188,9 @@ def cancelar_compra(cliente_id, id_compra):
                 msg_estorno = f"Erro ao comunicar com gateway: {str(ex)}"
                 status_estorno = "manual_action_required"
 
-        # Se tiver ID do Mercado Pago na compra
         elif compra.mercadopago_payment_id:
             try:
-                # sdk.refund().create(compra.mercadopago_payment_id)
+                sdk.refund().create(compra.mercadopago_payment_id)
                 msg_estorno = "Estorno via MP ID solicitado."
             except:
                 pass
@@ -5889,9 +6029,8 @@ def notificar_email():
 
         # Usamos compra.ref para exibir no título (ID visual), se existir, senão usa o ID numérico
 
-        titulo_pedido = compra.ref if hasattr(compra, 'ref') and compra.ref else compra.id
 
-        assunto = f"Pedido #{titulo_pedido} Confirmado! - Treco.store"
+        assunto = f"Pedido #{compra.id} Confirmado! - Treco.store"
 
         html = f"""
 
@@ -5929,7 +6068,7 @@ def notificar_email():
 
                                         <p style="color: #666666; font-size: 16px; line-height: 1.5; text-align: center;">
 
-                                            Obrigado! Seu pedido <strong>#{titulo_pedido}</strong> foi confirmado. Segue o resumo abaixo:
+                                            Obrigado! Seu pedido <strong>#{compra.id}</strong> foi confirmado. Segue o resumo abaixo:
 
                                         </p>
 
